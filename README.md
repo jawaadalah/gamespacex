@@ -1,1 +1,79 @@
-# GameSpaceX
+<div align="center">
+  <img src="assets/logo.png?v=1" width="280" alt="GameSpaceX logo">
+  <h1>GameSpaceX</h1>
+  <p><b>Game space for all Android phones — system boost, floating overlay game assist, PUBG Mobile Flash tools, screen capture &amp; FPS meter. No root, no ads.</b></p>
+  <p>
+    <img src="https://img.shields.io/badge/version-1.18.0-1F6FEB?style=for-the-badge&labelColor=0A1931" alt="version">
+    <img src="https://img.shields.io/badge/language-Java-1F6FEB?style=for-the-badge&labelColor=0A1931" alt="language">
+    <img src="https://img.shields.io/badge/license-MIT-1F6FEB?style=for-the-badge&labelColor=0A1931" alt="license">
+    <img src="https://img.shields.io/badge/by-Jawaadalah-1F6FEB?style=for-the-badge&labelColor=0A1931" alt="by Jawaadalah">
+  </p>
+</div>
+
+# GameSpaceX — Ruang Game untuk Semua HP Android
+
+GameSpaceX adalah aplikasi game space ala ponsel gaming, untuk **semua HP Android 7.0+** — bukan cuma HP flagship. Rasakan fitur ala ROG Phone di HP kamu sendiri: boost sebelum main, overlay melayang di dalam game, panel statistik live, dan tools khusus PUBG Mobile, semuanya **tanpa root, tanpa iklan, dan offline** (aplikasi tidak mengirim data apa pun).
+
+## ✨ Manfaat GameSpaceX
+
+- **Game lebih ringan sebelum main** — System Boost membersihkan aplikasi latar dan membebaskan RAM dalam sekali ketuk, dengan 3 level: Ringan, Standar, Ultra.
+- **Boost otomatis** — aktifkan sekali di Setelan, dan boost jalan sendiri setiap game terdeteksi di layar, dari ikon mana pun game dibuka.
+- **Pantau HP sambil main** — chip overlay melayang menampilkan RAM, baterai, suhu, CPU, GPU, FPS, dan ping secara live tanpa keluar dari game.
+- **Panel cepat di dalam game** — boost cepat, screenshot, rekam layar, kunci rotasi, dan penanda momen, semua dari satu panel melayang.
+- **Tools khusus PUBG Mobile** — timer zona aman, kompas derajat, Mode Match sekali ketuk, lab sensitivitas, tes ping server Asia, dan X Capture penanda momen otomatis.
+- **6 bahasa** — Bahasa Indonesia, English, Español, Português, Türkçe, dan Tiếng Việt. Seluruh teks aplikasi mengikuti bahasa pilihanmu.
+- **Ringan & privat** — ukuran kecil, berjalan offline, tanpa iklan, tanpa akun, tanpa pelacakan.
+
+## 🎮 Fitur Utama
+
+**Dashboard Live**
+RAM, baterai, suhu, penyimpanan, grafik CPU & GPU live, kecepatan cas baterai (watt/mA/voltase), info perangkat, dan riwayat sesi main.
+
+**Perpustakaan Game & Profil**
+Semua game terdeteksi otomatis. Setiap game punya profil sendiri: level performa, kecerahan, overlay, dan Auto-DND. Ketuk untuk memilih, tekan ▶ MAIN untuk bermain.
+
+**System Boost (tab Tools)**
+Boost resmi Android tanpa root: menutup proses latar aplikasi lain dan membebaskan RAM, lengkap dengan laporan hasil terukur (RAM bebas sebelum vs sesudah).
+
+**Overlay & Game Assist**
+Chip melayang yang isinya bisa kamu pilih sendiri (RAM/baterai/suhu/CPU/GPU/FPS/FPS Game/ping/timer), 5 gaya tampilan chip, panel cepat, crosshair, perisai tepi anti salah sentuh, kunci rotasi, layar tetap nyala, pengingat istirahat, rekam layar & screenshot tanpa popup izin berulang, tile Quick Settings, dan widget layar utama.
+
+**Mode — Profil PUBG Mobile Flash**
+- **Mode Match** — satu ketuk menyalakan paket lengkap: crosshair, perisai tepi, layar nyala, timer, FPS Game, DND, dan kunci rotasi. Bisa juga dari tile Quick Settings.
+- **Timer Zona Aman** — hitung mundur fase zona Erangel/Miramar/Livik tampil di chip overlay, plus saran rotasi per fase dan getar saat zona bergerak.
+- **Kompas Derajat** — pita arah 0–360° di atas layar untuk callout cepat ke squad.
+- **Panduan Sudut Granat** — garis acuan elevasi 15°/30°/45° untuk memperkirakan lemparan.
+- **Statistik Match Kilat** — catat peringkat, kill, dan WWCD; rekap otomatis.
+- **Lab Sensitivitas** — simpan angka Kamera/ADS/Gyro per scope (Red Dot sampai 8x).
+- **Ping Server Asia** — tes titik cloud Singapura, Mumbai, Tokyo, Seoul, Sydney; yang tercepat otomatis dipakai ping overlay.
+- **X Capture** — tandai momen penting (knock, clutch, WWCD) secara manual ⚑ atau otomatis saat layar berubah ekstrem, lalu tinjau daftarnya kapan saja.
+
+**FPS Meter Jujur**
+Dua meter: FPS layar (laju frame yang terukur dari overlay) dan FPS Game — diukur dari analisis layar memakai izin tangkap layar resmi Android, tanpa root. Angka mengikuti gerak game saat gameplay aktif.
+
+## 📥 Cara Pasang
+
+1. Buka halaman **[Releases](https://github.com/jawaadalah/gamespacex/releases)** dan unduh `GameSpaceX.apk` dari rilis terbaru.
+2. Pasang APK-nya (izinkan "pasang dari sumber tidak dikenal" untuk browser/pengelola berkasmu bila diminta).
+3. Buka GameSpaceX, lalu berikan izin yang diminta sesuai fitur yang ingin dipakai:
+   - **Tampil di atas aplikasi lain** — untuk overlay & chip melayang.
+   - **Akses Penggunaan** — untuk waktu main per game dan boost otomatis.
+   - **Tangkap layar** — hanya saat kamu memakai rekam layar, screenshot, FPS Game, atau X Capture (diminta sekali per sesi).
+
+## 🕹️ Cara Pakai
+
+- **Boost sebelum main**: tab **Tools** → pilih level → **BOOST SEKARANG**. Atau nyalakan *Boost otomatis saat game terdeteksi* di **Setelan** dan lupakan — boost jalan sendiri tiap kamu membuka game.
+- **Overlay di dalam game**: tab **Setelan** → nyalakan *Overlay melayang* → chip muncul di atas game. Ketuk chip untuk membuka panel cepat.
+- **Atur isi chip**: tab **Tools**, kartu Game Assist — pilih sendiri data yang tampil, gaya chip, tata letak, dan posisinya.
+- **Main PUBG lebih siap**: tab **Mode** → aktifkan **Mode Match** sebelum masuk lobby, mulai **Timer Zona** saat lingkaran pertama muncul, dan tandai momen seru dengan ⚑.
+- **Ganti bahasa**: tab **Setelan** → kartu **Bahasa** → pilih bahasa; seluruh aplikasi langsung berubah.
+
+## 🔒 Privasi & Keamanan Akun
+
+- Sepenuhnya **offline** — tidak ada server, tidak ada pengiriman data, tidak ada iklan.
+- **Tanpa root** dan hanya memakai izin resmi Android.
+- GameSpaceX **tidak mengubah file atau konfigurasi game** dan tidak menyediakan fitur curang (tidak ada auto-aim, macro, atau modifikasi gameplay) — tools-nya bersifat overlay, pencatatan, dan pemantauan untuk keamanan akunmu.
+
+---
+
+**GameSpaceX** • by Jawaadalah • Lisensi MIT
