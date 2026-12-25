@@ -85,6 +85,10 @@ public class CaptureActivity extends Activity {
                 i.putExtra("mode", mode);
                 startCaptureService(i);
             } else {
+                if ("fps".equals(mode)) {
+                    getSharedPreferences("gs", MODE_PRIVATE).edit()
+                        .putBoolean("assist_fps_game", false).apply();
+                }
                 Toast.makeText(this, "Izin tangkap layar ditolak", Toast.LENGTH_SHORT).show();
             }
         }

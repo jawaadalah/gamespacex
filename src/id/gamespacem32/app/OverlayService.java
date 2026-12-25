@@ -87,6 +87,7 @@ public class OverlayService extends Service {
     // FEATURE_CHIP_CPU_GPU sampler state
     private long prevCpuTotal = -1, prevCpuIdle = -1;
     private String gpuPathCache;
+    private static long[] cpuMaxFreqCache;
     // FEATURE_CHIP_STYLES state
     private int lastChipStyle = -1;
     private int lastChipPos = -1;
@@ -97,6 +98,12 @@ public class OverlayService extends Service {
     private int frameCount = 0;
     private long fpsWindowStart = 0;
     private volatile int currentFps = -1;
+    private boolean destroyed = false;
+    private int lastOpacity = -1; private int lastTextSize = -1;
+    private int lastCrossStyle = -1; private int lastCrossColor = -1; private int lastCrossSize = -1;
+    private volatile int pingGeneration = 0;
+    private String lastForegroundGame = null;
+    private long lastFgCheckAt = 0;
 
     @Override public IBinder onBind(Intent i) { return null; }
 
@@ -107,6 +114,7 @@ public class OverlayService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         sp = getSharedPreferences("gs", MODE_PRIVATE);
+        PerformanceEngine.ensureMigrated(sp);
         startMillis = System.currentTimeMillis();
         Notification n;
         if (Build.VERSION.SDK_INT >= 26) {
@@ -121,8 +129,9 @@ public class OverlayService extends Service {
         try { startForeground(7, n); } catch (Throwable t) { /* keep service alive; overlay still works */ }
         if (!Settings.canDrawOverlays(this)) { stopSelf(); return; }
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        float opacity = sp.getInt("overlay_opacity", 90) / 100f;
-        int sizeSp = sp.getInt("overlay_size", 12);
+        float opacity = Math.max(30, Math.min(100, sp.getInt("overlay_opacity", 90))) / 100f;
+        int sizeSp = Math.max(10, Math.min(20, sp.getInt("overlay_size", 12)));
+        lastOpacity = sp.getInt("overlay_opacity", 90); lastTextSize = sizeSp;
         chipText = Ui.tv(this, "...", sizeSp, Ui.INK, true);
         chipText.setBackground(Ui.bg(Ui.CARD2, 30, 2)); chipText.setPadding(28, 14, 28, 14); chipText.setAlpha(opacity);
         chip = chipText;
@@ -133,12 +142,28 @@ public class OverlayService extends Service {
             int sx, sy; float tx, ty; long downAt;
             @Override public boolean onTouch(View v, MotionEvent e) {
                 if (e.getAction() == MotionEvent.ACTION_DOWN) { sx = chipParams.x; sy = chipParams.y; tx = e.getRawX(); ty = e.getRawY(); downAt = System.currentTimeMillis(); return true; }
-                if (e.getAction() == MotionEvent.ACTION_MOVE) { chipParams.x = sx + (int) (e.getRawX() - tx); chipParams.y = sy + (int) (e.getRawY() - ty); wm.updateViewLayout(chip, chipParams); return true; }
-                if (e.getAction() == MotionEvent.ACTION_UP && System.currentTimeMillis() - downAt < 250) { togglePanel(); return true; }
-                return false;
+                if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    chipParams.x = sx + (int) (e.getRawX() - tx); chipParams.y = sy + (int) (e.getRawY() - ty);
+                    try { wm.updateViewLayout(chip, chipParams); } catch (Throwable ignored) {}
+                    return true;
+                }
+                if (e.getAction() == MotionEvent.ACTION_UP) {
+                    float moved = Math.abs(e.getRawX() - tx) + Math.abs(e.getRawY() - ty);
+                    // A quick drag must not also open the panel on release.
+                    if (System.currentTimeMillis() - downAt < 300 && moved < Ui.dp(OverlayService.this, 12)) togglePanel();
+                    return true;
+                }
+                return e.getAction() == MotionEvent.ACTION_CANCEL;
             }
         });
-        wm.addView(chip, chipParams);
+        try {
+            wm.addView(chip, chipParams);
+        } catch (Throwable t) {
+            // Overlay permission revoked between check and addView: stop
+            // cleanly instead of crashing the service.
+            stopSelf();
+            return;
+        }
         running = true;
         applyChipStyle();
         applyChipPos();
@@ -149,7 +174,7 @@ public class OverlayService extends Service {
      *  3 Kaca, 4 Kotak. Re-applied live when the pref changes. */
     private void applyChipStyle() {
         if (chipText == null || sp == null) return;
-        int st = sp.getInt("chip_style", 0);
+        int st = Math.max(0, Math.min(4, sp.getInt("chip_style", 0)));
         lastChipStyle = st;
         int bgColor = Ui.CARD2, radius = 30, stroke = 2, txt = Ui.INK, padX = 28, padY = 14;
         switch (st) {
@@ -162,12 +187,12 @@ public class OverlayService extends Service {
         chipText.setBackground(Ui.bg(bgColor, radius, stroke));
         chipText.setTextColor(txt);
         chipText.setPadding(padX, padY, padX, padY);
-        chipText.setAlpha(sp.getInt("overlay_opacity", 90) / 100f);
+        chipText.setAlpha(Math.max(30, Math.min(100, sp.getInt("overlay_opacity", 90))) / 100f);
     }
     /** Chip position presets — 0 kiri atas, 1 tengah atas, 2 kanan atas. */
     private void applyChipPos() {
         if (chipParams == null || sp == null) return;
-        int pos = sp.getInt("chip_pos", 0);
+        int pos = Math.max(0, Math.min(2, sp.getInt("chip_pos", 0)));
         lastChipPos = pos;
         chipParams.y = 120;
         if (pos == 1) { chipParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL; chipParams.x = 0; }
@@ -183,7 +208,7 @@ public class OverlayService extends Service {
         boolean crossOn = sp.getBoolean("assist_crosshair", false);
         if (crossOn && crosshair == null) {
             crosshair = new CrosshairView(this);
-            int sizePx = Ui.dp(this, sp.getInt("assist_cross_size", 24));
+            int sizePx = Ui.dp(this, Math.max(8, Math.min(40, sp.getInt("assist_cross_size", 24))));
             crossParams = new WindowManager.LayoutParams(sizePx, sizePx, overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                     | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
@@ -195,14 +220,21 @@ public class OverlayService extends Service {
             crosshair = null;
         }
         if (crosshair != null) {
-            crosshair.style = sp.getInt("assist_cross_style", 1);
-            crosshair.colorIdx = sp.getInt("assist_cross_color", 0);
-            int sizePx = Ui.dp(this, sp.getInt("assist_cross_size", 24));
+            int style = Math.max(0, Math.min(3, sp.getInt("assist_cross_style", 1)));
+            int color = Math.max(0, Math.min(3, sp.getInt("assist_cross_color", 0)));
+            int sizeDp = Math.max(8, Math.min(40, sp.getInt("assist_cross_size", 24)));
+            crosshair.style = style;
+            crosshair.colorIdx = color;
+            int sizePx = Ui.dp(this, sizeDp);
             if (crossParams != null && (crossParams.width != sizePx || crossParams.height != sizePx)) {
                 crossParams.width = sizePx; crossParams.height = sizePx;
                 try { wm.updateViewLayout(crosshair, crossParams); } catch (Throwable ignored) {}
             }
-            crosshair.invalidate();
+            // Only redraw when something actually changed (was: every tick).
+            if (style != lastCrossStyle || color != lastCrossColor || sizeDp != lastCrossSize) {
+                lastCrossStyle = style; lastCrossColor = color; lastCrossSize = sizeDp;
+                crosshair.invalidate();
+            }
         }
         // FEATURE_GRENADE_GUIDE window sync (static elevation fan, touch-through)
         boolean ggOn = sp.getBoolean("pubg_grenade_guide", false);
@@ -223,14 +255,20 @@ public class OverlayService extends Service {
             try {
                 PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
                 wakeLock = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "GameSpaceX:assist");
-                wakeLock.acquire();
+                wakeLock.setReferenceCounted(false);
+                // Bounded hold; applyAssist re-acquires on tick while enabled,
+                // so a forgotten overlay cannot pin the screen on forever.
+                wakeLock.acquire(4 * 60 * 60 * 1000L);
             } catch (Throwable ignored) {}
         } else if (!wlOn && wakeLock != null && wakeLock.isHeld()) {
             try { wakeLock.release(); } catch (Throwable ignored) {}
         }
         boolean pingOn = sp.getBoolean("assist_ping", false);
         if (pingOn && !pingRunning) startPingThread();
-        if (!pingOn && pingRunning) { pingRunning = false; if (pingThread != null) pingThread.interrupt(); }
+        if (!pingOn && pingRunning) {
+            pingRunning = false; pingGeneration++;
+            if (pingThread != null) pingThread.interrupt();
+        }
         boolean fpsOn = sp.getBoolean("assist_fps", false);
         if (fpsOn && !fpsRunning) startFpsCounter();
         if (!fpsOn && fpsRunning) stopFpsCounter();
@@ -294,8 +332,8 @@ public class OverlayService extends Service {
         };
         Sensor acc = sensorMgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         Sensor mg = sensorMgr.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD);
-        if (acc != null) sensorMgr.registerListener(compassListener, acc, SensorManager.SENSOR_DELAY_GAME);
-        if (mg != null) sensorMgr.registerListener(compassListener, mg, SensorManager.SENSOR_DELAY_GAME);
+        if (acc != null) sensorMgr.registerListener(compassListener, acc, SensorManager.SENSOR_DELAY_UI);
+        if (mg != null) sensorMgr.registerListener(compassListener, mg, SensorManager.SENSOR_DELAY_UI);
     }
     private void stopCompassSensors() {
         if (sensorMgr != null && compassListener != null) { try { sensorMgr.unregisterListener(compassListener); } catch (Throwable ignored) {} }
@@ -367,26 +405,45 @@ public class OverlayService extends Service {
      *  DND when granted, and locks rotation when writable. OFF reverses the
      *  parts this mode owns. */
     public static void applyMatchMode(Context ctx, SharedPreferences prefs, boolean on) {
+        boolean wasOn = prefs.getBoolean("pubg_match", false);
+        String[] owned = {"assist_crosshair", "assist_edge", "assist_wakelock",
+            "assist_timer", "assist_fps_game"};
         SharedPreferences.Editor ed = prefs.edit();
         ed.putBoolean("pubg_match", on);
-        ed.putBoolean("assist_crosshair", on);
-        ed.putBoolean("assist_edge", on);
-        ed.putBoolean("assist_wakelock", on);
-        ed.putBoolean("assist_timer", on);
-        ed.putBoolean("assist_fps_game", on);
-        ed.apply();
-        setDnd(ctx, on);
         if (on) {
+            if (!wasOn) {
+                // Remember what the user already had on, so switching Match
+                // off restores their setup instead of forcing everything off.
+                for (String key : owned) ed.putBoolean("pubg_match_prev_" + key, prefs.getBoolean(key, false));
+            }
+            for (String key : owned) ed.putBoolean(key, true);
+            ed.apply();
+            GameProfile.acquireDnd(ctx, prefs, "match");
+            if (Settings.canDrawOverlays(ctx) && !running) {
+                prefs.edit().putBoolean("overlay_on", true).apply();
+                start(ctx);
+            }
             if (!prefs.getBoolean("assist_rotlock", false) && Settings.System.canWrite(ctx)) {
                 toggleRotationLock(ctx, prefs);
                 prefs.edit().putBoolean("pubg_match_rot", prefs.getBoolean("assist_rotlock", false)).apply();
             }
-            CaptureActivity.launch(ctx, "fps");
+            if (!CaptureService.fpsCapturing) CaptureActivity.launch(ctx, "fps");
         } else {
+            boolean fpsWasOnBefore = prefs.getBoolean("pubg_match_prev_assist_fps_game", false);
+            for (String key : owned) {
+                ed.putBoolean(key, prefs.getBoolean("pubg_match_prev_" + key, false));
+                ed.remove("pubg_match_prev_" + key);
+            }
+            ed.apply();
+            // Shared DND ownership: restores the base filter only when no
+            // game profile still wants DND.
+            GameProfile.releaseDnd(ctx, prefs, "match");
             if (prefs.getBoolean("pubg_match_rot", false) && prefs.getBoolean("assist_rotlock", false)) toggleRotationLock(ctx, prefs);
             prefs.edit().putBoolean("pubg_match_rot", false).apply();
-            Intent stop = new Intent(ctx, CaptureService.class); stop.setAction(CaptureService.ACTION_STOP_FPS);
-            try { ctx.startService(stop); } catch (Throwable ignored) {}
+            if (!fpsWasOnBefore) {
+                Intent stop = new Intent(ctx, CaptureService.class); stop.setAction(CaptureService.ACTION_STOP_FPS);
+                try { ctx.startService(stop); } catch (Throwable ignored) {}
+            }
         }
     }
     public static void setDnd(Context ctx, boolean on) {
@@ -429,7 +486,7 @@ public class OverlayService extends Service {
      *  bottom screen edges so palms do not trigger accidental touches mid-game. */
     private void applyEdgeShield() {
         boolean on = sp.getBoolean("assist_edge", false);
-        int ew = Ui.dp(this, sp.getInt("assist_edge_w", 14));
+        int ew = Ui.dp(this, Math.max(6, Math.min(32, sp.getInt("assist_edge_w", 14))));
         if (on && edgeL == null) {
             int col = Color.argb(28, 0, 229, 255);
             edgeL = new View(this); edgeL.setBackgroundColor(col);
@@ -470,15 +527,16 @@ public class OverlayService extends Service {
     }
     private void startPingThread() {
         pingRunning = true;
+        final int generation = ++pingGeneration;
         pingThread = new Thread(() -> {
-            while (pingRunning) {
+            while (pingRunning && generation == pingGeneration) {
                 long t0 = System.nanoTime(); boolean ok = false;
                 // FEATURE_PING_ASIA: when a PUBG Asia server was chosen as the
                 // fastest, the chip ping measures that host instead of 1.1.1.1.
                 String ph = sp.getString("pubg_ping_host", "");
                 boolean custom = ph != null && !ph.isEmpty();
                 try { Socket s = new Socket(); s.connect(new InetSocketAddress(custom ? ph : "1.1.1.1", custom ? 443 : 53), 2000); s.close(); ok = true; } catch (Throwable ignored) {}
-                lastPingMs = ok ? (System.nanoTime() - t0) / 1_000_000 : -1;
+                if (generation == pingGeneration) lastPingMs = ok ? (System.nanoTime() - t0) / 1_000_000 : -1;
                 try { Thread.sleep(3000); } catch (InterruptedException e) { break; }
             }
         });
@@ -506,10 +564,16 @@ public class OverlayService extends Service {
             }
         } catch (Throwable ignored) {}
         int cores = Runtime.getRuntime().availableProcessors();
+        if (cpuMaxFreqCache == null || cpuMaxFreqCache.length != cores) {
+            cpuMaxFreqCache = new long[cores];
+            for (int i = 0; i < cores; i++) {
+                cpuMaxFreqCache[i] = readLongFile("/sys/devices/system/cpu/cpu" + i + "/cpufreq/cpuinfo_max_freq");
+            }
+        }
         float sum = 0; int n = 0;
         for (int i = 0; i < cores; i++) {
             long cur = readLongFile("/sys/devices/system/cpu/cpu" + i + "/cpufreq/scaling_cur_freq");
-            long max = readLongFile("/sys/devices/system/cpu/cpu" + i + "/cpufreq/cpuinfo_max_freq");
+            long max = cpuMaxFreqCache[i];
             if (cur > 0 && max > 0) { sum += Math.min(100f, cur * 100f / max); n++; }
         }
         return n == 0 ? -1 : sum / n;
@@ -552,73 +616,119 @@ public class OverlayService extends Service {
         long s = ms / 1000, hh = s / 3600, mm = (s % 3600) / 60, ss = s % 60;
         return hh > 0 ? String.format(Locale.US, "%d:%02d:%02d", hh, mm, ss) : String.format(Locale.US, "%02d:%02d", mm, ss);
     }
-    /** Quick boost from the overlay panel: same background-cleanup as the Boost
-     *  tab, now with measured proof — free RAM before and after plus the number
-     *  of background apps asked to stop, reported in a toast and the chip. */
-    private void quickBoost() {
-        int level = sp.getInt("boost_level", 1);
-        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
-        ActivityManager.MemoryInfo before = new ActivityManager.MemoryInfo(); am.getMemoryInfo(before);
-        int killed = 0;
-        if (level >= 1) {
-            List<ApplicationInfo> apps = getPackageManager().getInstalledApplications(0);
-            for (ApplicationInfo ai : apps) {
-                if (ai.packageName.equals(getPackageName())) continue;
-                if ((ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0 && level < 2) continue;
-                try { am.killBackgroundProcesses(ai.packageName); killed++; } catch (Throwable ignored) {}
-            }
+    /** Quick/auto boost through the shared Adaptive Performance Engine v2:
+     *  protected packages, staged passes, thermal/battery guards and a
+     *  measured result. Runs off the UI thread inside the engine. */
+    private void quickBoost(int trigger) {
+        try {
+            String protect = PerformanceEngine.safeString(sp, "session_pkg", null);
+            quickBoost(trigger, protect, GameProfile.effectiveMode(sp, protect));
+        } catch (Throwable ignored) {}
+    }
+    private void quickBoost(int trigger, String protect, int level) {
+        try {
+            PerformanceEngine.boostAsync(this, level, trigger, protect, result -> {
+                try {
+                    if (destroyed) return;
+                    String msg;
+                    if (result.skipped) {
+                        msg = Lang.tr(this, "⚡ Boost dilewati: ") + Lang.tr(this, boostReasonText(result.reason))
+                            + (result.error != null ? " (" + result.error + ")" : "");
+                    } else {
+                        long freedMb = result.freedBytes() / (1024 * 1024);
+                        long freeMb = result.afterAvail / (1024 * 1024);
+                        msg = "⚡ Boost " + Lang.t(this, PerformanceEngine.modeNameKey(result.effectiveMode))
+                            + ": " + result.requestedStops
+                            + Lang.tr(this, " aplikasi diminta berhenti, RAM bebas ")
+                            + (freedMb >= 0 ? "+" : "") + freedMb
+                            + Lang.tr(this, " MB (sekarang ") + freeMb + " MB)";
+                    }
+                    try { Toast.makeText(OverlayService.this, msg, Toast.LENGTH_LONG).show(); }
+                    catch (Throwable ignored) {}
+                    updateChip();
+                } catch (Throwable ignored) {}
+            });
+        } catch (Throwable ignored) {}
+    }
+    private String boostReasonText(int reason) {
+        switch (reason) {
+            case PerformanceEngine.REASON_COOLDOWN: return "baru saja boost";
+            case PerformanceEngine.REASON_BUSY: return "mesin sedang bekerja";
+            case PerformanceEngine.REASON_HEALTHY: return "RAM masih sehat";
+            case PerformanceEngine.REASON_THERMAL: return "perlindungan suhu";
+            case PerformanceEngine.REASON_BATTERY: return "perlindungan baterai";
+            default: return "tekanan RAM";
         }
-        System.gc();
-        try { Thread.sleep(600); } catch (InterruptedException ignored) {}
-        ActivityManager.MemoryInfo after = new ActivityManager.MemoryInfo(); am.getMemoryInfo(after);
-        final long freedMb = (after.availMem - before.availMem) / (1024 * 1024);
-        final long freeMb = after.availMem / (1024 * 1024);
-        final int k = killed;
-        h.post(() -> {
-            String msg = freedMb > 5
-                ? Lang.tr(this, "⚡ Boost cepat: ") + k + Lang.tr(this, " aplikasi latar dibersihkan, RAM bebas naik ") + freedMb + Lang.tr(this, " MB (sekarang ") + freeMb + " MB)"
-                : Lang.tr(this, "⚡ Boost cepat: ") + k + Lang.tr(this, " aplikasi latar diminta berhenti, RAM bebas ") + freeMb + Lang.tr(this, " MB (sistem sudah relatif bersih / Android membatasi pembersihan latar)");
-            Toast.makeText(OverlayService.this, msg, Toast.LENGTH_LONG).show();
-            updateChip();
-        });
     }
 
     private final Runnable tick = new Runnable() { @Override public void run() {
+        if (destroyed) return;
         if (sp != null && sp.getInt("chip_style", 0) != lastChipStyle) applyChipStyle();
         if (sp != null && sp.getInt("chip_pos", 0) != lastChipPos) applyChipPos();
-        applyAssist(); checkAutoBoost(); updateChip(); h.postDelayed(this, 2000);
+        if (sp != null && chipText != null) {
+            int opacity = sp.getInt("overlay_opacity", 90);
+            int textSize = Math.max(10, Math.min(20, sp.getInt("overlay_size", 12)));
+            if (opacity != lastOpacity) { lastOpacity = opacity; applyChipStyle(); }
+            if (textSize != lastTextSize) { lastTextSize = textSize; chipText.setTextSize(textSize); }
+        }
+        applyAssist(); try { checkForegroundGame(); } catch (Throwable ignored) {} updateChip();
+        int refresh = sp == null ? 2000 : Math.max(1000, Math.min(5000, sp.getInt("overlay_refresh_ms", 2000)));
+        if (!destroyed) h.postDelayed(this, refresh);
     } };
     // FEATURE_AUTO_BOOST_FG state
     private String lastBoostedPkg;
-    /** Smart auto-boost: when a known game (library list, or any PUBG Mobile
-     *  package) comes to the foreground, run Boost Cepat ONCE for that game
-     *  session — however the game was launched. Leaving to a non-game app
-     *  re-arms it. Needs Usage Access; without it detection returns null and
-     *  nothing happens (the switch in Setelan says so). */
-    private void checkAutoBoost() {
-        if (sp == null || !sp.getBoolean("auto_boost_fg", false)) return;
+    private boolean isKnownGame(String fg) {
+        return fg != null && !fg.equals(getPackageName())
+            && (fg.startsWith("com.tencent.ig") || fg.startsWith("com.pubg.")
+                || fg.equals("com.vng.pubgmobile")
+                || PerformanceEngine.safeStringSet(sp, "known_games").contains(fg));
+    }
+    /** Foreground-game tracking while the overlay runs:
+     *  - entering a known game applies its profile session (Auto-DND /
+     *    explicit brightness) however the game was launched, and runs the
+     *    once-per-session auto-boost with that game's profile level when
+     *    the auto-boost switch is on;
+     *  - leaving to a non-game app (or back to GameSpaceX) restores the
+     *    profile session and re-arms the auto-boost.
+     *  Needs Usage Access; without it detection returns null and nothing
+     *  happens (launching from the Game tab still applies the profile). */
+    private void checkForegroundGame() {
+        if (sp == null) return;
+        long now = System.currentTimeMillis();
+        if (now - lastFgCheckAt < 2000) return;
+        lastFgCheckAt = now;
         String fg = foregroundPackage();
         if (fg == null) return;
-        boolean isGame = !fg.equals(getPackageName()) && (fg.startsWith("com.tencent.ig") || fg.startsWith("com.pubg.") || fg.equals("com.vng.pubgmobile")
-            || sp.getStringSet("known_games", java.util.Collections.emptySet()).contains(fg));
-        if (isGame) {
-            if (!fg.equals(lastBoostedPkg)) {
-                lastBoostedPkg = fg;
-                new Thread(this::quickBoost).start();
+        // Transient system surfaces (shade, permission dialog, installer)
+        // must not end the profile session or re-arm auto-boost.
+        if (fg.equals("com.android.systemui")
+                || fg.contains("permissioncontroller")
+                || fg.contains("packageinstaller")) return;
+        if (isKnownGame(fg)) {
+            if (!fg.equals(lastForegroundGame)) {
+                lastForegroundGame = fg;
+                String label = fg;
+                try {
+                    label = String.valueOf(getPackageManager().getApplicationLabel(
+                        getPackageManager().getApplicationInfo(fg, 0)));
+                } catch (Throwable ignored) {}
+                sp.edit().putString("session_pkg", fg).putString("session_label", label).apply();
+                GameProfile.applySession(this, sp, fg);
             }
-        } else lastBoostedPkg = null;
+            if (sp.getBoolean("auto_boost_fg", false) && !fg.equals(lastBoostedPkg)) {
+                lastBoostedPkg = fg;
+                quickBoost(PerformanceEngine.TRIGGER_AUTO, fg, GameProfile.effectiveMode(sp, fg));
+            }
+        } else {
+            if (lastForegroundGame != null) {
+                lastForegroundGame = null;
+                GameProfile.restoreSession(this, sp);
+            }
+            lastBoostedPkg = null;
+        }
     }
     private String foregroundPackage() {
-        try {
-            android.app.usage.UsageStatsManager usm = (android.app.usage.UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
-            if (usm == null) return null;
-            long now = System.currentTimeMillis();
-            android.app.usage.UsageEvents ev = usm.queryEvents(now - 15000, now);
-            android.app.usage.UsageEvents.Event e = new android.app.usage.UsageEvents.Event();
-            String last = null;
-            while (ev.hasNextEvent()) { ev.getNextEvent(e); if (e.getEventType() == 1) last = e.getPackageName(); }
-            return last;
-        } catch (Throwable t) { return null; }
+        return PerformanceEngine.foregroundPackage(this);
     }
     private void updateChip() {
         if (chipText == null) return;
@@ -689,7 +799,10 @@ public class OverlayService extends Service {
         chipText.setText(sb.toString());
     }
     private void togglePanel() {
-        if (panelOpen) { if (panel != null) wm.removeView(panel); panelOpen = false; pingView = null; return; }
+        if (panelOpen) {
+            if (panel != null) { try { wm.removeView(panel); } catch (Throwable ignored) {} }
+            panelOpen = false; panel = null; pingView = null; return;
+        }
         // FEATURE_PANEL_SCROLL_FIX: the panel content is taller than a landscape
         // screen, which hid the close button and trapped the user. Now the panel
         // is height-capped and scrollable, with a big ✕ close button at the top.
@@ -712,11 +825,20 @@ public class OverlayService extends Service {
         try { bright.setProgress(Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128)); } catch (Exception ignored) {}
         bright.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int v, boolean u) {
+                if (!u) return;
                 if (Settings.System.canWrite(OverlayService.this)) {
                     Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
                     Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, Math.max(10, v));
                 }
-            } public void onStartTrackingTouch(SeekBar s) {} public void onStopTrackingTouch(SeekBar s) {}
+            }
+            public void onStartTrackingTouch(SeekBar s) {
+                if (!Settings.System.canWrite(OverlayService.this)) {
+                    Toast.makeText(OverlayService.this, Lang.tr(OverlayService.this,
+                        "Kecerahan perlu izin Ubah setelan sistem — ada di Setelan > Pusat Izin"),
+                        Toast.LENGTH_LONG).show();
+                }
+            }
+            public void onStopTrackingTouch(SeekBar s) {}
         });
         box.addView(bright);
         box.addView(Ui.tv(this, "Volume media", 12, Ui.MUTED, false));
@@ -736,7 +858,7 @@ public class OverlayService extends Service {
             box.addView(pingView);
         }
         android.widget.Button boost = Ui.btn(this, "⚡ Boost Cepat", true);
-        boost.setOnClickListener(v -> new Thread(this::quickBoost).start());
+        boost.setOnClickListener(v -> quickBoost(PerformanceEngine.TRIGGER_QUICK));
         box.addView(boost);
         android.widget.Button rec = Ui.btn(this, CaptureService.recording ? "⏹ Stop Rekam Layar" : "⏺ Rekam Layar", false);
         rec.setOnClickListener(v -> {
@@ -819,7 +941,10 @@ public class OverlayService extends Service {
         lp.gravity = Gravity.CENTER; panel = sv; wm.addView(panel, lp); panelOpen = true;
     }
     @Override public void onDestroy() {
+        destroyed = true;
         running = false;
+        pingGeneration++;
+        if (sp != null) GameProfile.restoreSession(this, sp);
         // FEATURE_SESSION_HISTORY: log this overlay session (game package,
         // start time, duration) so the Tools tab can show a session recap.
         try {
@@ -832,10 +957,13 @@ public class OverlayService extends Service {
                 int from = Math.max(0, parts.length - 39);
                 for (int i = from; i < parts.length; i++) keep.append(parts[i]).append("\n");
                 keep.append(entry);
-                sp.edit().putString("session_log", keep.toString()).apply();
+                // Clear the session identity after logging so the next
+                // overlay run does not re-log a stale game.
+                sp.edit().putString("session_log", keep.toString())
+                    .remove("session_pkg").remove("session_label").apply();
             }
         } catch (Throwable ignored) {}
-        h.removeCallbacks(tick);
+        h.removeCallbacksAndMessages(null);
         stopCompassSensors();
         if (compass != null) { try { wm.removeView(compass); } catch (Throwable ignored) {} compass = null; }
         stopFpsCounter();

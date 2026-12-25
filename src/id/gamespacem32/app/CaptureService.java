@@ -60,6 +60,20 @@ public class CaptureService extends Service {
     private File outFile;
     private ParcelFileDescriptor pfd;
     private boolean shotDone = false;
+    private boolean shotInProgress = false;
+    private final Runnable fpsTicker = new Runnable() {
+        @Override public void run() {
+            if (!fpsCapturing) return;
+            long now = System.currentTimeMillis();
+            // Static screens deliver no new frames: without this ticker the
+            // chip would keep showing the last FPS forever instead of 0.
+            if (fpsWinStart > 0 && now - fpsWinStart >= 1000) {
+                gameFps = (int) Math.round(fpsChanges * 1000.0 / (now - fpsWinStart));
+                fpsChanges = 0; fpsWinStart = now;
+            }
+            h.postDelayed(this, 500);
+        }
+    };
     private boolean ending = false;
     private long fpsPrevHash = 0;
     private int fpsChanges = 0;
@@ -74,7 +88,7 @@ public class CaptureService extends Service {
      *  "absMillis|M" (manual) or "absMillis|A" (auto) joined by ";", capped 100. */
     public static void addMarker(android.content.Context ctx, String type) {
         try {
-            android.content.SharedPreferences sp = ctx.getSharedPreferences("gamespace", android.content.Context.MODE_PRIVATE);
+            android.content.SharedPreferences sp = ctx.getSharedPreferences("gs", android.content.Context.MODE_PRIVATE);
             String old = sp.getString("moment_log", "");
             java.util.ArrayList<String> list = new java.util.ArrayList<>();
             if (!old.isEmpty()) for (String e : old.split(";")) if (!e.isEmpty()) list.add(e);
@@ -93,7 +107,7 @@ public class CaptureService extends Service {
         long now = System.currentTimeMillis();
         if (now - lastAutoMark < 20000) return;
         try {
-            android.content.SharedPreferences sp = getSharedPreferences("gamespace", MODE_PRIVATE);
+            android.content.SharedPreferences sp = getSharedPreferences("gs", MODE_PRIVATE);
             if (!sp.getBoolean("xcapture_auto", false)) return;
             lastAutoMark = now;
             addMarker(this, "A");
@@ -236,14 +250,22 @@ public class CaptureService extends Service {
         } catch (Throwable t) {
             toast("Gagal mulai rekam: " + t.getMessage());
             releaseRecorder();
+            deletePendingOutput(); // no orphan pending MediaStore row
         }
     }
 
     private void stopRecording() {
         if (!recording) { releaseRecorder(); return; }
         recording = false;
-        try { if (recorder != null) recorder.stop(); } catch (Throwable ignored) {}
+        boolean stopOk = true;
+        try { if (recorder != null) recorder.stop(); }
+        catch (Throwable t) { stopOk = false; } // e.g. stopped too quickly
         releaseRecorder();
+        if (!stopOk) {
+            deletePendingOutput();
+            toast("Rekaman terlalu singkat / gagal — file dibuang");
+            return;
+        }
         try {
             if (outUri != null && Build.VERSION.SDK_INT >= 29) {
                 ContentValues cv = new ContentValues();
@@ -256,6 +278,13 @@ public class CaptureService extends Service {
         toast("⏹ Rekaman tersimpan di Movies/GameSpaceX");
     }
 
+    private void deletePendingOutput() {
+        try { if (outUri != null) getContentResolver().delete(outUri, null, null); } catch (Throwable ignored) {}
+        outUri = null;
+        try { if (outFile != null && outFile.exists()) outFile.delete(); } catch (Throwable ignored) {}
+        outFile = null;
+    }
+
     private void releaseRecorder() {
         try { if (recVd != null) recVd.release(); } catch (Throwable ignored) {}
         recVd = null;
@@ -266,9 +295,10 @@ public class CaptureService extends Service {
     }
 
     private void takeShot(DisplayMetrics dm) {
-        if (session == null) return;
+        if (session == null || shotInProgress) return;
         try {
             shotDone = false;
+            shotInProgress = true;
             shotReader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2);
             shotVd = session.createVirtualDisplay("gsx-shot", dm.widthPixels, dm.heightPixels, dm.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, shotReader.getSurface(), null, null);
@@ -285,8 +315,13 @@ public class CaptureService extends Service {
                     int paddedW = rs / ps;
                     Bitmap full = Bitmap.createBitmap(paddedW, dm.heightPixels, Bitmap.Config.ARGB_8888);
                     full.copyPixelsFromBuffer(buf);
-                    Bitmap bmp = Bitmap.createBitmap(full, 0, 0, dm.widthPixels, dm.heightPixels);
-                    saveShot(bmp);
+                    final Bitmap bmp = Bitmap.createBitmap(full, 0, 0, dm.widthPixels, dm.heightPixels);
+                    if (full != bmp) full.recycle();
+                    // PNG compression of a full-res frame must not block the
+                    // main thread (overlay chip would freeze).
+                    new Thread(() -> {
+                        try { saveShot(bmp); } finally { bmp.recycle(); }
+                    }).start();
                 } catch (Throwable t) {
                     toast("Screenshot gagal: " + t.getMessage());
                 } finally {
@@ -294,7 +329,7 @@ public class CaptureService extends Service {
                     releaseShot();
                 }
             }, h);
-            h.postDelayed(() -> { if (!shotDone) { toast("Screenshot timeout"); releaseShot(); } }, 5000);
+            h.postDelayed(() -> { if (shotInProgress && !shotDone) { toast("Screenshot timeout"); releaseShot(); } }, 5000);
         } catch (Throwable t) {
             toast("Screenshot gagal: " + t.getMessage());
             releaseShot();
@@ -302,6 +337,7 @@ public class CaptureService extends Service {
     }
 
     private void releaseShot() {
+        shotInProgress = false;
         try { if (shotVd != null) shotVd.release(); } catch (Throwable ignored) {}
         shotVd = null;
         try { if (shotReader != null) shotReader.close(); } catch (Throwable ignored) {}
@@ -388,9 +424,13 @@ public class CaptureService extends Service {
                 }
             }, h);
             fpsCapturing = true;
+            getSharedPreferences("gs", MODE_PRIVATE).edit().putBoolean("assist_fps_game", true).apply();
+            h.removeCallbacks(fpsTicker);
+            h.postDelayed(fpsTicker, 500);
             toast("🎞 Pengukuran FPS game aktif — lihat chip overlay");
         } catch (Throwable t) {
             toast("Pengukuran FPS gagal: " + t.getMessage());
+            getSharedPreferences("gs", MODE_PRIVATE).edit().putBoolean("assist_fps_game", false).apply();
             stopFpsCapture();
         }
     }
@@ -398,6 +438,7 @@ public class CaptureService extends Service {
     private void stopFpsCapture() {
         fpsCapturing = false;
         gameFps = -1;
+        h.removeCallbacks(fpsTicker);
         try { if (fpsVd != null) fpsVd.release(); } catch (Throwable ignored) {}
         fpsVd = null;
         try { if (fpsReader != null) fpsReader.close(); } catch (Throwable ignored) {}
@@ -406,6 +447,7 @@ public class CaptureService extends Service {
 
     private void endSession() {
         ending = true;
+        getSharedPreferences("gs", MODE_PRIVATE).edit().putBoolean("assist_fps_game", false).apply();
         if (recording) stopRecording();
         stopFpsCapture();
         releaseShot();
@@ -424,7 +466,10 @@ public class CaptureService extends Service {
 
     @Override public void onDestroy() {
         ending = true;
-        if (recording) { recording = false; try { if (recorder != null) recorder.stop(); } catch (Throwable ignored) {} }
+        try { getSharedPreferences("gs", MODE_PRIVATE).edit().putBoolean("assist_fps_game", false).apply(); } catch (Throwable ignored) {}
+        // Finalize (or discard) the recording properly instead of leaving a
+        // pending MediaStore row that never becomes visible.
+        if (recording) stopRecording();
         stopFpsCapture();
         releaseShot();
         releaseRecorder();

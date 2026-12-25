@@ -9,13 +9,22 @@ import java.util.List;
 
 /** Session history chart: RAM % (accent) and battery temperature (blue). */
 public class ChartView extends View {
-    public final List<Float> ram = new ArrayList<>();
-    public final List<Float> temp = new ArrayList<>();
+    // Static session buffers: the Tools tab view is rebuilt on every visit,
+    // so instance lists always started empty and the chart never filled.
+    private static final List<Float> RAM = new ArrayList<>();
+    private static final List<Float> TEMP = new ArrayList<>();
+    public final List<Float> ram = RAM;
+    public final List<Float> temp = TEMP;
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     public ChartView(Context c) { super(c); }
+    public static void addGlobalSample(float ramPct, float tempC) {
+        synchronized (RAM) {
+            RAM.add(ramPct); TEMP.add(tempC);
+            while (RAM.size() > 60) { RAM.remove(0); TEMP.remove(0); }
+        }
+    }
     public void addSample(float ramPct, float tempC) {
-        ram.add(ramPct); temp.add(tempC);
-        while (ram.size() > 60) { ram.remove(0); temp.remove(0); }
+        addGlobalSample(ramPct, tempC);
         invalidate();
     }
     @Override protected void onDraw(Canvas c) {
@@ -27,7 +36,9 @@ public class ChartView extends View {
         p.setStyle(Paint.Style.FILL); p.setTextSize(26); p.setColor(Ui.ACCENT);
         c.drawText(Lang.tr(getContext(), "— RAM %"), 12, 30, p); p.setColor(ColorHelper.BLUE_TEXT); c.drawText(Lang.tr(getContext(), "— Suhu (skala 60C)"), 150, 30, p);
     }
-    private void drawLine(Canvas c, List<Float> data, float max, int color) {
+    private void drawLine(Canvas c, List<Float> src, float max, int color) {
+        java.util.ArrayList<Float> data;
+        synchronized (RAM) { data = new java.util.ArrayList<>(src); }
         if (data.size() < 2) return;
         p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(4); p.setColor(color);
         float step = (float) getWidth() / 59f;

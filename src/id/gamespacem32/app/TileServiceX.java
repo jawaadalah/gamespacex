@@ -29,7 +29,15 @@ public class TileServiceX extends TileService {
             }
             return;
         }
-        if (OverlayService.running) OverlayService.stop(this); else OverlayService.start(this);
+        // Keep the global switch in sync, or the app would restart the
+        // overlay on next open after the user stopped it from the tile.
+        if (OverlayService.running) {
+            getSharedPreferences("gs", MODE_PRIVATE).edit().putBoolean("overlay_on", false).apply();
+            OverlayService.stop(this);
+        } else {
+            getSharedPreferences("gs", MODE_PRIVATE).edit().putBoolean("overlay_on", true).apply();
+            OverlayService.start(this);
+        }
         refresh();
     }
     private void refresh() {

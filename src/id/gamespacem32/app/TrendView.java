@@ -13,7 +13,10 @@ import java.util.ArrayList;
  *  Scrolling 0-100% line with a soft fill, grid at 25/50/75%, and the
  *  latest value labelled in the corner. */
 public class TrendView extends View {
-    private final ArrayList<Float> data = new ArrayList<>();
+    private static final java.util.HashMap<String, ArrayList<Float>> HISTORY = new java.util.HashMap<>();
+    private ArrayList<Float> data = new ArrayList<>();
+    private final Path linePath = new Path();
+    private final Path fillPath = new Path();
     private static final int MAX = 60;
     private int lineColor = Ui.ACCENT;
     private String label = "CPU";
@@ -34,15 +37,21 @@ public class TrendView extends View {
 
     public void setup(int color, String lbl) {
         lineColor = color; label = lbl;
+        synchronized (HISTORY) {
+            data = HISTORY.get(lbl);
+            if (data == null) { data = new ArrayList<>(); HISTORY.put(lbl, data); }
+        }
         lineP.setColor(color);
         fillP.setColor(Color.argb(46, Color.red(color), Color.green(color), Color.blue(color)));
         invalidate();
     }
 
     public void addSample(float v) {
-        if (v < 0) return;
-        data.add(v);
-        while (data.size() > MAX) data.remove(0);
+        if (v < 0 || Float.isNaN(v)) return;
+        synchronized (HISTORY) {
+            data.add(Math.max(0f, Math.min(100f, v)));
+            while (data.size() > MAX) data.remove(0);
+        }
         invalidate();
     }
 
@@ -55,22 +64,24 @@ public class TrendView extends View {
             cv.drawLine(0, y, w, y, gridP);
             cv.drawText((100 - q * 25) + "", 4, y - 4, txtP);
         }
-        if (data.size() >= 2) {
+        java.util.ArrayList<Float> snap;
+        synchronized (HISTORY) { snap = new java.util.ArrayList<>(data); }
+        if (snap.size() >= 2) {
             float stepX = w / (float) (MAX - 1);
-            float x0 = w - (data.size() - 1) * stepX;
-            Path p = new Path();
-            for (int i = 0; i < data.size(); i++) {
+            float x0 = w - (snap.size() - 1) * stepX;
+            linePath.reset(); fillPath.reset();
+            for (int i = 0; i < snap.size(); i++) {
                 float x = x0 + i * stepX;
-                float y = h - (data.get(i) / 100f) * (h - 8) - 4;
-                if (i == 0) p.moveTo(x, y); else p.lineTo(x, y);
+                float y = h - (snap.get(i) / 100f) * (h - 8) - 4;
+                if (i == 0) { linePath.moveTo(x, y); fillPath.moveTo(x, y); }
+                else { linePath.lineTo(x, y); fillPath.lineTo(x, y); }
             }
-            Path f = new Path(p);
-            f.lineTo(w, h); f.lineTo(x0, h); f.close();
-            cv.drawPath(f, fillP);
-            cv.drawPath(p, lineP);
+            fillPath.lineTo(w, h); fillPath.lineTo(x0, h); fillPath.close();
+            cv.drawPath(fillPath, fillP);
+            cv.drawPath(linePath, lineP);
             txtP.setColor(lineColor);
             txtP.setFakeBoldText(true);
-            cv.drawText(label + " " + Math.round(data.get(data.size() - 1)) + "%", w - 130, 26, txtP);
+            cv.drawText(label + " " + Math.round(snap.get(snap.size() - 1)) + "%", w - 130, 26, txtP);
             txtP.setFakeBoldText(false);
         }
     }
