@@ -18,7 +18,7 @@ public class WidgetX extends AppWidgetProvider {
             RemoteViews rv = new RemoteViews(c.getPackageName(), R.layout.widget_x);
             ActivityManager am = (ActivityManager) c.getSystemService(Context.ACTIVITY_SERVICE);
             ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
+            if (am != null) am.getMemoryInfo(mi);
             int ramPct = (int) ((mi.totalMem - mi.availMem) * 100 / Math.max(1, mi.totalMem));
             Intent bi = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             int lvl = bi != null ? bi.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) : -1;

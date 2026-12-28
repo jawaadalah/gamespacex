@@ -2,7 +2,7 @@ package id.gamespacem32.app;
 // FEATURE_DASHBOARD FEATURE_GAME_LIBRARY FEATURE_SYSTEM_BOOST FEATURE_GAME_PROFILE
 // FEATURE_SETTINGS FEATURE_PING_TEST FEATURE_FPS_METER FEATURE_DEAD_PIXEL FEATURE_SENSORS FEATURE_PLAYTIME
 // FEATURE_LIVE_SEARCH FEATURE_GAME_SELECT FEATURE_CHIP_SELECTOR FEATURE_PREMIUM_UI
-// FEATURE_PORTAL_SPLASH FEATURE_PORTAL_ICON FEATURE_GAME_ASSIST FEATURE_CROSSHAIR FEATURE_UNIVERSAL_SUPPORT
+// FEATURE_PORTAL_SPLASH FEATURE_PORTAL_ICON FEATURE_CHIP_GRID_FIX FEATURE_PRO_UI_V220 FEATURE_GAME_ASSIST FEATURE_CROSSHAIR FEATURE_UNIVERSAL_SUPPORT
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.AlertDialog;
@@ -20,6 +20,8 @@ import android.hardware.SensorManager;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.telephony.TelephonyManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -68,8 +70,12 @@ public class MainActivity extends Activity {
     private boolean monitorRunning = false; private boolean fpsRunning = false;
     private boolean settingsDirtyOnResume = false;
     private boolean pingRunning = false; private boolean asiaPingRunning = false;
-    private final Button[] navBtns = new Button[5];
+    private final Button[] navBtns = new Button[4];
     private RingView ring; private TextView dashDetail; private ChartView chart;
+    // FEATURE_DASHBOARD_PRO_V230 fields
+    private TextView dashRam, dashFree, dashVolt, dashUp, dashStatus, dashBoostRec;
+    private RingView ringCpu, ringGpu, ringCharge, ringTemp, ringStorage, ringSignal;
+    private Button dashBoostBtn; private boolean livePulse = false;
     private TextView statBatt, statTemp, statStorage, statNet;
     // FEATURE_TREND_CHART + FEATURE_CHARGE_SPEED dashboard state
     private TrendView trendCpu, trendGpu; private TextView cpuBig, gpuBig, chargeText;
@@ -109,9 +115,9 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             try { requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 7); } catch (Exception ignored) {}
         }
-        Ui.applyAccent(sp.getString("accent", "cyan"));
+        Ui.applyAccent(PerformanceEngine.safeString(sp, "accent", "cyan"));
         PerformanceEngine.ensureMigrated(sp);
-        boostSel = PerformanceEngine.clampMode(sp.getInt("boost_level", 1));
+        boostSel = PerformanceEngine.clampMode(PerformanceEngine.safeInt(sp, "boost_level", 1));
         // Portal Ring splash only on cold start (not rotation / re-entry).
         if (!splashShown && b == null) showSplash(); else initMain();
     }
@@ -119,7 +125,7 @@ public class MainActivity extends Activity {
         buildShell();
         mainReady = true;
         int wantTab = getIntent() != null ? getIntent().getIntExtra("tab", -1) : -1;
-        showTab(wantTab >= 0 && wantTab <= 4 ? wantTab : 0);
+        showTab(wantTab >= 0 && wantTab <= 3 ? wantTab : 0);
         startMonitor(); syncFps();
         syncOverlayFromPref();
     }
@@ -135,10 +141,16 @@ public class MainActivity extends Activity {
         super.onResume();
         resumed = true;
         if (mainReady) {
+            // Back in the app with no overlay monitoring = game session over:
+            // restore profile DND/brightness instead of leaving them applied.
+            if (!OverlayService.running && GameProfile.activePkg(sp) != null) {
+                GameProfile.restoreSession(this, sp);
+                sp.edit().putBoolean("overlay_hidden_session", false).apply();
+            }
             syncOverlayFromPref();
             startMonitor(); syncFps();
             if (gyroScreenActive) registerGyro();
-            if (settingsDirtyOnResume && tab == 4) { settingsDirtyOnResume = false; showTab(4); }
+            if (settingsDirtyOnResume && tab == 3) { settingsDirtyOnResume = false; showTab(3); }
             else settingsDirtyOnResume = false;
         }
     }
@@ -153,7 +165,7 @@ public class MainActivity extends Activity {
         setIntent(intent);
         if (mainReady && intent != null) {
             int wantTab = intent.getIntExtra("tab", -1);
-            if (wantTab >= 0 && wantTab <= 4) showTab(wantTab);
+            if (wantTab >= 0 && wantTab <= 3) showTab(wantTab);
         }
     }
     private static int clampInt(int v, int min, int max) {
@@ -177,7 +189,7 @@ public class MainActivity extends Activity {
         // after 85%, then a short hold on 100%. Tap anywhere to skip.
         handler.postDelayed(new Runnable() { @Override public void run() {
             if (splashDone || !alive) return;
-            int inc = prog[0] > 85 ? 1 : (srnd.nextInt(10) < 7 ? 2 : 3);
+            int inc = prog[0] > 85 ? 1 : (srnd.nextInt(10) < 7 ? 3 : 4);
             prog[0] = Math.min(100, prog[0] + inc);
             if (splashView != null) splashView.setProgress(prog[0]);
             if (prog[0] >= 100) handler.postDelayed(() -> finishSplash(), 500);
@@ -190,43 +202,136 @@ public class MainActivity extends Activity {
         if (splashView != null) splashView.stop();
         initMain();
     }
+    @Override public void onBackPressed() {
+        if (gyroScreenActive) {
+            gyroScreenActive = false; unregisterGyro();
+            gyroViewRef = null; gyroVals = null;
+            if (root != null) { setContentView(root); return; }
+        }
+        if (deadView != null) {
+            deadView = null;
+            if (root != null) { setContentView(root); return; }
+        }
+        super.onBackPressed();
+    }
     @Override protected void onDestroy() { alive = false; handler.removeCallbacksAndMessages(null);
         unregisterGyro();
         super.onDestroy(); }
 
     private void buildShell() {
-        root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(Ui.BG);
+        // FEATURE_PRO_UI_V220: professional shell — logo mark + title block
+        // header, airy content column, floating pill bottom navigation.
+        root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Ui.BG);
         LinearLayout head = new LinearLayout(this); head.setOrientation(LinearLayout.VERTICAL);
         head.setBackground(Ui.headerBg(this));
-        head.setPadding(Ui.dp(this,18), Ui.dp(this,16), Ui.dp(this,18), Ui.dp(this,14));
-        head.addView(Ui.tv(this, "◢ GAMESPACEX", 22, Ui.ACCENT, true));
-        head.addView(Ui.tv(this, "Game Space untuk semua HP Android  •  by Jawaadalah", 11, Ui.MUTED, false));
-        // FEATURE_UNIVERSAL_SUPPORT: pill shows the REAL device, not hard-coded specs.
+        head.setPadding(Ui.dp(this,20), Ui.dp(this,20), Ui.dp(this,20), Ui.dp(this,18));
+        LinearLayout titleRow = new LinearLayout(this); titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        // FEATURE_HEADER_FIRE_FX_V260: animated red-black fire X logo,
+        // gaming-styled name, fire + rotating wheel strip under the name.
+        HeaderFx.LogoView logo = new HeaderFx.LogoView(this);
+        if (Build.VERSION.SDK_INT >= 21) logo.setElevation(Ui.dp(this, 8));
+        logo.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this,58), Ui.dp(this,58)));
+        titleRow.addView(logo);
+        LinearLayout titleCol = new LinearLayout(this); titleCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tcp = new LinearLayout.LayoutParams(0, -2, 1f);
+        tcp.setMargins(Ui.dp(this,14), 0, 0, 0); titleCol.setLayoutParams(tcp);
+        TextView appTitle = new TextView(this);
+        android.text.SpannableStringBuilder titleSb = new android.text.SpannableStringBuilder();
+        titleSb.append("GAME");
+        titleSb.setSpan(new android.text.style.ForegroundColorSpan(android.graphics.Color.WHITE),
+            0, 4, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        int sp0 = titleSb.length(); titleSb.append("SPACE");
+        titleSb.setSpan(new android.text.style.ForegroundColorSpan(Ui.ACCENT),
+            sp0, titleSb.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        int x0 = titleSb.length(); titleSb.append("X");
+        titleSb.setSpan(new android.text.style.ForegroundColorSpan(android.graphics.Color.rgb(255, 64, 28)),
+            x0, titleSb.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        titleSb.setSpan(new android.text.style.RelativeSizeSpan(1.22f),
+            x0, titleSb.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        appTitle.setText(titleSb);
+        appTitle.setTextSize(24);
+        appTitle.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        appTitle.setLetterSpacing(0.04f);
+        appTitle.setShadowLayer(6f, 0, 2f, android.graphics.Color.argb(160, 255, 60, 10));
+        titleCol.addView(appTitle);
+        titleCol.addView(Ui.tv(this, "Game Space untuk semua HP Android  •  by Ooblek", 11.5f, Ui.MUTED, false));
+        titleRow.addView(titleCol);
+        head.addView(titleRow);
         head.addView(Ui.pill(this, Build.MANUFACTURER + " " + Build.MODEL + "  •  Android " + Build.VERSION.RELEASE));
         root.addView(head);
-        ScrollView sv = new ScrollView(this); content = new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(Ui.dp(this,14), Ui.dp(this,10), Ui.dp(this,14), Ui.dp(this,14)); sv.addView(content);
+        View headLine = new View(this);
+        headLine.setBackground(new android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+            new int[]{ android.graphics.Color.TRANSPARENT, Ui.ACCENT, android.graphics.Color.TRANSPARENT }));
+        headLine.setLayoutParams(new LinearLayout.LayoutParams(-1, Ui.dp(this,2)));
+        root.addView(headLine);
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setFillViewport(true);
+        content = new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(Ui.dp(this,16), Ui.dp(this,14), Ui.dp(this,16), Ui.dp(this,22));
+        sv.addView(content);
         root.addView(sv, new LinearLayout.LayoutParams(-1, 0, 1f));
-        LinearLayout nav = new LinearLayout(this); nav.setBackgroundColor(Ui.CARD); nav.setPadding(4,4,4,4);
-        String[] labels = {"Dash", Lang.t(this, "nav_game"), Lang.t(this, "nav_tools"), Lang.t(this, "nav_mode"), Lang.t(this, "nav_settings")};
+        // Floating pill navigation
+        LinearLayout navWrap = new LinearLayout(this);
+        navWrap.setPadding(Ui.dp(this,14), Ui.dp(this,6), Ui.dp(this,14), Ui.dp(this,14));
+        navWrap.setBackgroundColor(Ui.BG);
+        LinearLayout nav = new LinearLayout(this);
+        android.graphics.drawable.GradientDrawable navBg =
+            new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                new int[]{ android.graphics.Color.rgb(16, 32, 62), android.graphics.Color.rgb(9, 18, 40) });
+        navBg.setCornerRadius(Ui.dp(this, 26));
+        navBg.setStroke(1, android.graphics.Color.argb(150, 52, 92, 158));
+        nav.setBackground(navBg);
+        if (Build.VERSION.SDK_INT >= 21) nav.setElevation(Ui.dp(this, 10));
+        nav.setPadding(Ui.dp(this,6), Ui.dp(this,6), Ui.dp(this,6), Ui.dp(this,6));
+        // FEATURE_FOUR_TABS_V290: Mode tab removed by user order; PUBG
+        // tools live inside Tools, settings is tab 3.
+        String[] labels = {"◈ Dash", "🎮 " + Lang.t(this, "nav_game"), "🧰 " + Lang.t(this, "nav_tools"),
+            "⚙ " + Lang.t(this, "nav_settings")};
         for (int i = 0; i < labels.length; i++) {
-            final int idx = i; Button nb = new Button(this); nb.setText(labels[i]); nb.setTextSize(12); nb.setAllCaps(false);
+            final int idx = i; Button nb = new Button(this);
+            nb.setText(labels[i]); nb.setTextSize(11.5f); nb.setAllCaps(false);
+            nb.setSingleLine(true);
+            nb.setMinHeight(Ui.dp(this, 52));
+            nb.setPadding(Ui.dp(this,2), Ui.dp(this,8), Ui.dp(this,2), Ui.dp(this,8));
             nb.setOnClickListener(v -> showTab(idx));
             navBtns[i] = nb;
-            nav.addView(nb, new LinearLayout.LayoutParams(0, -2, 1f));
+            LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (i > 0) np.setMargins(Ui.dp(this,4), 0, 0, 0);
+            nav.addView(nb, np);
         }
-        root.addView(nav); setContentView(root);
+        navWrap.addView(nav, new LinearLayout.LayoutParams(-1, -2));
+        root.addView(navWrap);
+        setContentView(root);
         refreshNav();
     }
     private void refreshNav() {
         for (int i = 0; i < navBtns.length; i++) {
             if (navBtns[i] == null) continue;
-            if (i == tab) { navBtns[i].setBackground(Ui.bg(Ui.ACCENT, Ui.dp(this,10), 0)); navBtns[i].setTextColor(Ui.DARKTXT); navBtns[i].setTypeface(android.graphics.Typeface.DEFAULT_BOLD); }
-            else { navBtns[i].setBackground(Ui.bg(Ui.CARD2, Ui.dp(this,10), 0)); navBtns[i].setTextColor(Ui.INK); navBtns[i].setTypeface(android.graphics.Typeface.DEFAULT); }
+            if (i == tab) {
+                android.graphics.drawable.GradientDrawable g =
+                    new android.graphics.drawable.GradientDrawable(
+                        android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                        new int[]{ Ui.ACCENT, Ui.BLUE });
+                g.setCornerRadius(Ui.dp(this, 20));
+                navBtns[i].setBackground(g);
+                navBtns[i].setTextColor(android.graphics.Color.WHITE);
+                navBtns[i].setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                if (Build.VERSION.SDK_INT >= 21) navBtns[i].setElevation(Ui.dp(this, 6));
+            } else {
+                navBtns[i].setBackground(Ui.bg(android.graphics.Color.TRANSPARENT, Ui.dp(this,20), 0));
+                navBtns[i].setTextColor(Ui.MUTED);
+                navBtns[i].setTypeface(android.graphics.Typeface.DEFAULT);
+                if (Build.VERSION.SDK_INT >= 21) navBtns[i].setElevation(0);
+            }
         }
     }
     private void showTab(int i) { tab = i; refreshNav(); content.removeAllViews();
-        if (i == 0) tabDashboard(); else if (i == 1) tabGames(); else if (i == 2) tabTools(); else if (i == 3) tabMode(); else tabSettings();
+        if (i == 0) tabDashboard(); else if (i == 1) tabGames(); else if (i == 2) tabTools(); else tabSettings();
         syncFps();
     }
     private void title(String s) { content.addView(Ui.sectionTitle(this, s)); }
@@ -239,48 +344,84 @@ public class MainActivity extends Activity {
 
     // ---------- DASHBOARD ----------
     private void tabDashboard() {
-        title(Lang.t(this, "dashboard"));
-        // Premium hero: gradient panel with the RAM ring + live detail
+        // FEATURE_DASHBOARD_PRO_V230: hero ring + icon detail rows + RAM
+        // status pill + LIVE indicator, one-tap adaptive boost card with
+        // live recommendation, compact stat grid up top, then full-width
+        // CPU/GPU trend cards with the big number in the header row.
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        LinearLayout titleBox = new LinearLayout(this);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
+        titleBox.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        // Reuse section title styling inside the weighted box.
+        LinearLayout st = Ui.sectionTitle(this, Lang.t(this, "dashboard"));
+        titleBox.addView(st);
+        titleRow.addView(titleBox);
+        content.addView(titleRow);
+
         LinearLayout hero = new LinearLayout(this); hero.setOrientation(LinearLayout.VERTICAL);
-        hero.setBackground(Ui.headerBg(this));
-        hero.setPadding(Ui.dp(this,14), Ui.dp(this,12), Ui.dp(this,14), Ui.dp(this,12));
-        LinearLayout.LayoutParams herp = new LinearLayout.LayoutParams(-1, -2); herp.setMargins(0, 0, 0, Ui.dp(this,12)); hero.setLayoutParams(herp);
+        hero.setBackground(Ui.heroBg(this));
+        if (Build.VERSION.SDK_INT >= 21) hero.setElevation(Ui.dp(this, 8));
+        hero.setPadding(Ui.dp(this,18), Ui.dp(this,16), Ui.dp(this,18), Ui.dp(this,16));
+        LinearLayout.LayoutParams herp = new LinearLayout.LayoutParams(-1, -2);
+        herp.setMargins(0, 0, 0, Ui.dp(this,14)); hero.setLayoutParams(herp);
         LinearLayout top = new LinearLayout(this); top.setOrientation(LinearLayout.HORIZONTAL);
-        ring = new RingView(this); ring.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this,150), Ui.dp(this,150))); top.addView(ring);
-        dashDetail = Ui.tv(this, "...", 13, Ui.INK, false); dashDetail.setPadding(Ui.dp(this,12), Ui.dp(this,10), 0, 0);
-        dashDetail.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
-        top.addView(dashDetail); hero.addView(top);
+        top.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        ring = new RingView(this);
+        ring.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this,148), Ui.dp(this,148)));
+        top.addView(ring);
+        LinearLayout detail = new LinearLayout(this); detail.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(0, -2, 1f);
+        dlp.setMargins(Ui.dp(this,14), 0, 0, 0); detail.setLayoutParams(dlp);
+        dashRam = detailRow(detail, "🧠", "RAM");
+        dashFree = detailRow(detail, "🆓", "Bebas");
+        dashVolt = detailRow(detail, "🔋", "Voltase");
+        dashUp = detailRow(detail, "⏱", "Uptime");
+        dashStatus = Ui.pill(this, "RAM …");
+        detail.addView(dashStatus);
+        top.addView(detail);
+        hero.addView(top);
+        // FEATURE_DASHBOARD_RINGS_V240: CPU + GPU + charging as professional
+        // mini rings inside the RAM hero — one glance, no separate cards.
+        View heroDiv = new View(this);
+        heroDiv.setBackground(new android.graphics.drawable.GradientDrawable(
+            android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+            new int[]{ android.graphics.Color.TRANSPARENT,
+                android.graphics.Color.argb(150, 0, 190, 255),
+                android.graphics.Color.TRANSPARENT }));
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(-1, Ui.dp(this,1));
+        divLp.setMargins(0, Ui.dp(this,14), 0, Ui.dp(this,12));
+        heroDiv.setLayoutParams(divLp);
+        hero.addView(heroDiv);
+        LinearLayout ringsRow = new LinearLayout(this);
+        ringsRow.setOrientation(LinearLayout.HORIZONTAL);
+        ringCpu = miniRing(ringsRow, "CPU");
+        ringGpu = miniRing(ringsRow, "GPU");
+        ringCharge = miniRing(ringsRow, "Battery");
+        hero.addView(ringsRow);
+        // FEATURE_DASHBOARD_RINGS2_V250: suhu + storage + sinyal also join
+        // the RAM hero as rings — every live stat in one panel.
+        LinearLayout ringsRow2 = new LinearLayout(this);
+        ringsRow2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rr2 = new LinearLayout.LayoutParams(-1, -2);
+        rr2.setMargins(0, Ui.dp(this,10), 0, 0); ringsRow2.setLayoutParams(rr2);
+        ringTemp = miniRing(ringsRow2, "Suhu");
+        ringStorage = miniRing(ringsRow2, "Storage");
+        ringSignal = miniRing(ringsRow2, "Sinyal");
+        hero.addView(ringsRow2);
         content.addView(hero);
-        // FEATURE_TREND_CHART cards: CPU and GPU in SEPARATE live charts
-        LinearLayout cpuCard = Ui.card(this); cpuCard.addView(Ui.cardHeader(this, "📈 CPU — Live"));
-        cpuBig = Ui.tv(this, "…", 20, Ui.ACCENT, true); cpuCard.addView(cpuBig);
-        trendCpu = new TrendView(this); trendCpu.setup(Ui.ACCENT, "CPU");
-        trendCpu.setLayoutParams(new LinearLayout.LayoutParams(-1, Ui.dp(this, 84)));
-        cpuCard.addView(trendCpu);
-        content.addView(cpuCard);
-        LinearLayout gpuCard = Ui.card(this); gpuCard.addView(Ui.cardHeader(this, "📈 GPU — Live"));
-        gpuBig = Ui.tv(this, "…", 20, Ui.GREEN, true); gpuCard.addView(gpuBig);
-        trendGpu = new TrendView(this); trendGpu.setup(Ui.GREEN, "GPU");
-        trendGpu.setLayoutParams(new LinearLayout.LayoutParams(-1, Ui.dp(this, 84)));
-        gpuCard.addView(trendGpu);
-        content.addView(gpuCard);
-        // FEATURE_CHARGE_SPEED card
-        LinearLayout chargeCard = Ui.card(this); chargeCard.addView(Ui.cardHeader(this, "🔌 Kecepatan Cas Baterai"));
-        chargeText = Ui.tv(this, "…", 13, Ui.INK, false); chargeCard.addView(chargeText);
-        chargeCard.addView(Ui.tv(this, "Arus & watt dibaca live dari BatteryManager saat charger tercolok — tanda ± karena arah arus berbeda antar perangkat.", 11, Ui.MUTED, false));
-        content.addView(chargeCard);
-        Ui.gap(content, this, 4);
-        // 2-column mini stat grid (premium UI)
-        LinearLayout row1 = new LinearLayout(this); row1.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout cBatt = Ui.statCard(this, "BATERAI"); statBatt = (TextView) cBatt.getChildAt(1); row1.addView(cBatt);
-        LinearLayout cTemp = Ui.statCard(this, "SUHU"); statTemp = (TextView) cTemp.getChildAt(1);
-        LinearLayout.LayoutParams tp = (LinearLayout.LayoutParams) cTemp.getLayoutParams(); tp.setMargins(Ui.dp(this,6), 0, 0, Ui.dp(this,10)); row1.addView(cTemp);
-        content.addView(row1);
-        LinearLayout row2 = new LinearLayout(this); row2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout cSto = Ui.statCard(this, "STORAGE BEBAS"); statStorage = (TextView) cSto.getChildAt(1); row2.addView(cSto);
-        LinearLayout cNet = Ui.statCard(this, "JARINGAN"); statNet = (TextView) cNet.getChildAt(1);
-        LinearLayout.LayoutParams np = (LinearLayout.LayoutParams) cNet.getLayoutParams(); np.setMargins(Ui.dp(this,6), 0, 0, Ui.dp(this,10)); row2.addView(cNet);
-        content.addView(row2);
+
+        // One-tap adaptive boost straight from the dashboard.
+        LinearLayout boostCard = Ui.card(this);
+        boostCard.addView(Ui.cardHeader(this, "🚀 Boost Cepat — Mesin Adaptif"));
+        dashBoostRec = Ui.tv(this, "…", 12.5f, Ui.ACCENT, true);
+        boostCard.addView(dashBoostRec);
+        dashBoostBtn = Ui.btn(this, "⚡ BOOST SEKARANG", true);
+        dashBoostBtn.setOnClickListener(v -> dashBoost());
+        boostCard.addView(dashBoostBtn);
+        content.addView(boostCard);
+
         LinearLayout info = Ui.card(this); info.addView(Ui.cardHeader(this, "Perangkat"));
         content.addView(info);
         line(info, "Perangkat", Build.MANUFACTURER + " " + Build.MODEL);
@@ -291,6 +432,189 @@ public class MainActivity extends Activity {
         line(info, "Refresh rate layar", displayRefreshRate());
         line(info, "Optimasi", "Dioptimalkan otomatis untuk perangkat ini");
         updateDashboard();
+        updateDashBoostRec();
+    }
+    /** Network label + ring percent for the Sinyal ring: WiFi link quality
+     *  or mobile signal level when Android exposes it, else type only. */
+    private String[] signalInfo() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return new String[]{"—", "0"};
+            boolean wifi = false, mobile = false, connected = false;
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.net.Network net = cm.getActiveNetwork();
+                android.net.NetworkCapabilities caps =
+                    net != null ? cm.getNetworkCapabilities(net) : null;
+                if (caps != null) {
+                    connected = caps.hasCapability(
+                        android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                    wifi = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI);
+                    mobile = caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR);
+                }
+            }
+            if (!connected) {
+                android.net.NetworkInfo ni = cm.getActiveNetworkInfo();
+                if (ni != null && ni.isConnected()) {
+                    connected = true;
+                    wifi = ni.getType() == ConnectivityManager.TYPE_WIFI;
+                    mobile = ni.getType() == ConnectivityManager.TYPE_MOBILE;
+                }
+            }
+            if (!connected && Build.VERSION.SDK_INT >= 23) {
+                // Data may be off while the SIM still has signal: scan every
+                // network for a cellular/wifi transport before saying Offline.
+                try {
+                    for (android.net.Network n : cm.getAllNetworks()) {
+                        android.net.NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                        if (c == null) continue;
+                        if (c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                            connected = true; mobile = true; break;
+                        }
+                        if (c.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) {
+                            connected = true; wifi = true; break;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (!connected) {
+                // Last resort: telephony radio state (SIM signal, data off).
+                try {
+                    TelephonyManager tm = (TelephonyManager) getSystemService(TELEPHONY_SERVICE);
+                    if (tm != null && tm.getSimState() == TelephonyManager.SIM_STATE_READY) {
+                        int type = tm.getDataNetworkType();
+                        if (type == TelephonyManager.NETWORK_TYPE_UNKNOWN)
+                            type = tm.getVoiceNetworkType();
+                        if (type != TelephonyManager.NETWORK_TYPE_UNKNOWN) {
+                            String lbl = type == TelephonyManager.NETWORK_TYPE_LTE ? "4G"
+                                : type == TelephonyManager.NETWORK_TYPE_NR ? "5G"
+                                : (type == TelephonyManager.NETWORK_TYPE_HSPAP
+                                   || type == TelephonyManager.NETWORK_TYPE_HSPA
+                                   || type == TelephonyManager.NETWORK_TYPE_UMTS) ? "3G"
+                                : type == TelephonyManager.NETWORK_TYPE_EDGE
+                                   || type == TelephonyManager.NETWORK_TYPE_GPRS ? "2G" : "Mobile";
+                            int pct2 = 50;
+                            if (Build.VERSION.SDK_INT >= 28) {
+                                android.telephony.SignalStrength ss = tm.getSignalStrength();
+                                if (ss != null) pct2 = Math.max(10, ss.getLevel() * 25);
+                            }
+                            return new String[]{lbl, String.valueOf(pct2)};
+                        }
+                    }
+                } catch (Throwable ignored) {}
+                return new String[]{Lang.tr(this, "Offline"), "0"};
+            }
+            if (wifi) {
+                int pct = 75;
+                try {
+                    WifiManager wm = (WifiManager) getApplicationContext()
+                        .getSystemService(WIFI_SERVICE);
+                    int rssi = wm != null && wm.getConnectionInfo() != null
+                        ? wm.getConnectionInfo().getRssi() : -100;
+                    pct = Math.max(10, WifiManager.calculateSignalLevel(rssi, 5) * 25);
+                } catch (Throwable ignored) {}
+                return new String[]{"WiFi", String.valueOf(pct)};
+            }
+            String label = "Mobile";
+            int pct = 60;
+            try {
+                TelephonyManager tm = (TelephonyManager) getSystemService(TELEPHONY_SERVICE);
+                if (tm != null) {
+                    int type = tm.getDataNetworkType();
+                    label = type == TelephonyManager.NETWORK_TYPE_LTE ? "4G"
+                        : type == TelephonyManager.NETWORK_TYPE_NR ? "5G"
+                        : (type == TelephonyManager.NETWORK_TYPE_HSPAP
+                           || type == TelephonyManager.NETWORK_TYPE_HSPA
+                           || type == TelephonyManager.NETWORK_TYPE_UMTS) ? "3G"
+                        : type == TelephonyManager.NETWORK_TYPE_EDGE
+                           || type == TelephonyManager.NETWORK_TYPE_GPRS ? "2G" : "Mobile";
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        android.telephony.SignalStrength ss = tm.getSignalStrength();
+                        if (ss != null) pct = Math.max(10, ss.getLevel() * 25);
+                    }
+                }
+            } catch (Throwable ignored) {}
+            return new String[]{label, String.valueOf(pct)};
+        } catch (Throwable t) { return new String[]{"—", "0"}; }
+    }
+    /** Icon + label + value row inside the dashboard hero. Returns value view. */
+    private TextView detailRow(LinearLayout parent, String icon, String label) {
+        LinearLayout r = new LinearLayout(this); r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+        rp.setMargins(0, Ui.dp(this,3), 0, Ui.dp(this,3)); r.setLayoutParams(rp);
+        TextView ic = Ui.tv(this, icon, 14, Ui.INK, false);
+        ic.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this,30), -2));
+        r.addView(ic);
+        TextView lab = Ui.tv(this, label, 12.5f, Ui.MUTED, false);
+        lab.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this,62), -2));
+        r.addView(lab);
+        TextView val = Ui.tv(this, "…", 13.5f, Ui.INK, true);
+        val.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        r.addView(val);
+        parent.addView(r);
+        return val;
+    }
+    /** Mini ring column inside the hero: ring + caption under it. */
+    private RingView miniRing(LinearLayout parent, String caption) {
+        LinearLayout col = new LinearLayout(this); col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1f));
+        RingView r = new RingView(this);
+        r.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this,96), Ui.dp(this,96)));
+        col.addView(r);
+        TextView cap = Ui.tv(this, caption, 12.5f, Ui.MUTED, true);
+        cap.setGravity(android.view.Gravity.CENTER);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+        clp.setMargins(0, Ui.dp(this,4), 0, 0); cap.setLayoutParams(clp);
+        col.addView(cap);
+        parent.addView(col);
+        return r;
+    }
+    private void updateDashBoostRec() {
+        if (dashBoostRec == null) return;
+        try {
+            PerformanceEngine.Snapshot snap = PerformanceEngine.snapshot(this);
+            StringBuilder sb = new StringBuilder();
+            sb.append(Lang.tr(this, "Rekomendasi sekarang: "))
+              .append(Lang.t(this, PerformanceEngine.modeNameKey(snap.recommendedMode)))
+              .append(Lang.tr(this, " • RAM bebas ")).append(snap.availPct).append("%");
+            if (snap.tempC > 0) sb.append(Lang.tr(this, " • suhu "))
+                .append(String.format(Locale.US, "%.1f", snap.tempC)).append("°C");
+            if (snap.batteryPct >= 0) sb.append(Lang.tr(this, " • baterai "))
+                .append(snap.batteryPct).append("%");
+            sb.append(" • ").append(Lang.tr(this, reasonText(snap.reason)));
+            dashBoostRec.setText(sb.toString());
+        } catch (Throwable ignored) {}
+    }
+    private void dashBoost() {
+        try {
+            if (dashBoostBtn != null) {
+                dashBoostBtn.setEnabled(false);
+                dashBoostBtn.setText(Lang.tr(this, "BOOST BERJALAN…"));
+            }
+            PerformanceEngine.boostAsync(this, PerformanceEngine.MODE_ADAPTIVE,
+                PerformanceEngine.TRIGGER_MANUAL, null, result -> {
+                    try {
+                        toast(result.skipped ? "Boost dilewati — RAM masih sehat"
+                            : "Boost selesai: " + result.requestedStops
+                              + " aplikasi diminta berhenti");
+                        updateDashBoostRec();
+                        updateDashboard();
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (dashBoostBtn != null) {
+                            dashBoostBtn.setEnabled(true);
+                            dashBoostBtn.setText(Lang.tr(this, "⚡ BOOST SEKARANG"));
+                        }
+                    }
+                });
+        } catch (Throwable t) {
+            if (dashBoostBtn != null) {
+                dashBoostBtn.setEnabled(true);
+                dashBoostBtn.setText(Lang.tr(this, "⚡ BOOST SEKARANG"));
+            }
+            toast("Boost dilewati: " + t.getClass().getSimpleName());
+        }
     }
     // FEATURE_UNIVERSAL_SUPPORT: real chipset / display values from the actual device.
     private String chipsetName() {
@@ -321,7 +645,8 @@ public class MainActivity extends Activity {
     }
     private void updateDashboard() {
         ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo(); am.getMemoryInfo(mi);
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        if (am != null) am.getMemoryInfo(mi);
         float ramPct = (mi.totalMem - mi.availMem) * 100f / Math.max(1, mi.totalMem);
         // Session history samples on every tab, not only while Dashboard is
         // open — otherwise the Tools chart stayed empty forever.
@@ -334,40 +659,90 @@ public class MainActivity extends Activity {
         long totalS = sf.getTotalBytes(), freeS = sf.getAvailableBytes();
         String charge = bat[3] == BatteryManager.BATTERY_STATUS_CHARGING ? "mengisi" : bat[3] == BatteryManager.BATTERY_STATUS_FULL ? "penuh" : "tidak mengisi";
         ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-        NetworkInfo ni = cm.getActiveNetworkInfo();
+        NetworkInfo ni = cm != null ? cm.getActiveNetworkInfo() : null;
         String net = ni == null ? "offline" : ni.getTypeName();
         long up = SystemClock.elapsedRealtime(); String uptime = String.format(Locale.US, "%d jam %d mnt", TimeUnit.MILLISECONDS.toHours(up), TimeUnit.MILLISECONDS.toMinutes(up) % 60);
-        int threshold = sp.getInt("temp_warn", 42);
+        int threshold = PerformanceEngine.safeInt(sp, "temp_warn", 42);
         String warn = bat[1] >= threshold ? "\n⚠ " + Lang.tr(MainActivity.this, "Suhu melewati ambang") + " " + threshold + "°C!" : "";
-        dashDetail.setText("RAM: " + fmtMB(mi.totalMem - mi.availMem) + " / " + fmtMB(mi.totalMem)
-            + "\n" + Lang.tr(MainActivity.this, "Bebas") + ": " + fmtMB(mi.availMem)
-            + "\n" + Lang.tr(MainActivity.this, "Voltase") + ": " + String.format(Locale.US, "%.2f", bat[2]) + " V (" + Lang.tr(MainActivity.this, charge) + ")"
-            + "\nUptime: " + uptime + warn);
-        if (statBatt != null) statBatt.setText(String.format(Locale.US, "%.0f%%", bat[0]));
-        if (statTemp != null) statTemp.setText(String.format(Locale.US, "%.1f°C", bat[1]));
-        if (statStorage != null) statStorage.setText(fmtMB(freeS));
-        if (statNet != null) statNet.setText(net);
-        // FEATURE_TREND_CHART sampling (separate charts) + FEATURE_CHARGE_SPEED
+        if (dashRam != null) dashRam.setText(fmtMB(mi.totalMem - mi.availMem) + " / " + fmtMB(mi.totalMem));
+        if (dashFree != null) dashFree.setText(fmtMB(mi.availMem)
+            + " (" + Math.round(mi.availMem * 100f / Math.max(1, mi.totalMem)) + "%)");
+        if (dashVolt != null) dashVolt.setText(String.format(Locale.US, "%.2f", bat[2])
+            + " V (" + Lang.tr(MainActivity.this, charge) + ")");
+        if (dashUp != null) dashUp.setText(uptime + warn);
+        if (dashStatus != null) {
+            float freePct = mi.availMem * 100f / Math.max(1, mi.totalMem);
+            String st = freePct >= 30 ? "● RAM Sehat"
+                : freePct >= 18 ? "● RAM Mulai Tertekan" : "● RAM Tertekan — Boost Disarankan";
+            dashStatus.setText(Lang.tr(MainActivity.this, st));
+            dashStatus.setTextColor(freePct >= 30 ? Ui.GREEN
+                : freePct >= 18 ? android.graphics.Color.rgb(250, 204, 21) : Ui.RED);
+        }
+        updateDashBoostRec();
+        // FEATURE_DASHBOARD_RINGS2_V250 feed: suhu / storage / sinyal rings.
+        if (ringTemp != null) {
+            ringTemp.setData(Math.max(0f, Math.min(100f, bat[1] / 60f * 100f)),
+                String.format(Locale.US, "%.1f°", bat[1]), Lang.tr(MainActivity.this, "Suhu"));
+        }
+        if (ringStorage != null) {
+            ringStorage.setData(freeS * 100f / Math.max(1, totalS),
+                String.format(Locale.US, "%.1fGB", freeS / 1073741824.0),
+                Lang.tr(MainActivity.this, "Storage"));
+        }
+        if (ringSignal != null) {
+            String[] sig = signalInfo();
+            float pctSig = 0f;
+            try { pctSig = Float.parseFloat(sig[1]); } catch (Throwable ignored) {}
+            ringSignal.setData(pctSig, sig[0], Lang.tr(MainActivity.this, "Sinyal"));
+        }
+        // FEATURE_DASHBOARD_RINGS_V240: CPU/GPU/Cas mini rings in the hero.
         float cpuU = cpuUsage();
         float gpuU = gpuUsage();
-        if (trendCpu != null && cpuU >= 0) trendCpu.addSample(cpuU);
-        if (trendGpu != null && gpuU >= 0) trendGpu.addSample(gpuU);
-        if (cpuBig != null) cpuBig.setText(cpuU >= 0 ? Math.round(cpuU) + "%" : "tidak terbaca di HP ini");
-        if (gpuBig != null) gpuBig.setText(gpuU >= 0 ? Math.round(gpuU) + "%" : "tidak terbaca (sysfs GPU dikunci pabrikan)");
-        if (chargeText != null) {
+        if (ringCpu != null) {
+            if (cpuU >= 0) ringCpu.setData(cpuU, Math.round(cpuU) + "%", "CPU");
+            else ringCpu.setData(0, "—", "CPU");
+        }
+        if (ringGpu != null) {
+            if (gpuU >= 0) ringGpu.setData(gpuU, Math.round(gpuU) + "%", "GPU");
+            else ringGpu.setData(0, "—", "GPU");
+        }
+        if (ringCharge != null) {
             try {
                 BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
-                long curUa = bm != null ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) : Long.MIN_VALUE;
+                // FEATURE_WATT_UNIT_FIX_V272: some Samsung firmware reports
+                // CURRENT_NOW in mA instead of uA (proven 0.0W on M32 while
+                // charging). Normalize by magnitude; fall back to average.
+                long curRaw = bm != null ? bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) : Long.MIN_VALUE;
+                if ((curRaw == Long.MIN_VALUE || curRaw == 0) && bm != null) {
+                    long avg = bm.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE);
+                    if (avg != Long.MIN_VALUE && avg != 0) curRaw = avg;
+                }
+                double curA = 0;
+                if (curRaw != Long.MIN_VALUE && curRaw != 0) {
+                    double absRaw = Math.abs((double) curRaw);
+                    curA = absRaw >= 20000 ? absRaw / 1_000_000.0 : absRaw / 1000.0;
+                }
+                long curUa = curA > 0 ? 1 : 0;
                 boolean charging = bat[3] == BatteryManager.BATTERY_STATUS_CHARGING;
                 boolean full = bat[3] == BatteryManager.BATTERY_STATUS_FULL;
-                if (full) chargeText.setText(Lang.tr(MainActivity.this, "🔋 Baterai penuh — charger tercolok, arus berhenti."));
-                else if (charging && curUa != Long.MIN_VALUE && curUa != 0) {
-                    double amps = Math.abs(curUa) / 1_000_000.0;
-                    double watts = amps * bat[2];
-                    chargeText.setText(String.format(Locale.US, Lang.tr(MainActivity.this, "⚡ Mengecas: ±%.1f W  •  %.0f mA  •  %.2f V"), watts, amps * 1000, bat[2]));
-                } else if (charging) chargeText.setText(Lang.tr(MainActivity.this, "⚡ Mengecas… (arus belum terbaca)"));
-                else chargeText.setText(Lang.tr(MainActivity.this, "Tidak mengecas — colok charger untuk melihat kecepatan cas live di sini."));
-            } catch (Throwable t) { chargeText.setText(Lang.tr(MainActivity.this, "Kecepatan cas tidak terbaca di HP ini.")); }
+                float battPct = Math.max(0f, Math.min(100f, bat[0]));
+                if (full) {
+                    ringCharge.setData(100, "100%", Lang.tr(MainActivity.this, "Penuh"));
+                } else if (charging && curUa != 0 && curA * bat[2] >= 0.05) {
+                    double watts = curA * bat[2];
+                    ringCharge.setData(battPct,
+                        String.format(Locale.US, "%.1fW", watts),
+                        Lang.tr(MainActivity.this, "Mengecas"));
+                } else if (charging) {
+                    ringCharge.setData(battPct, Math.round(battPct) + "%",
+                        Lang.tr(MainActivity.this, "Mengecas"));
+                } else {
+                    ringCharge.setData(battPct, Math.round(battPct) + "%",
+                        Lang.tr(MainActivity.this, "Battery"));
+                }
+            } catch (Throwable t) {
+                ringCharge.setData(0, "—", Lang.tr(MainActivity.this, "Battery"));
+            }
         }
     }
     /** FEATURE_CPU_GPU_FALLBACK: CPU usage with layered sources. Primary:
@@ -457,7 +832,7 @@ public class MainActivity extends Activity {
         handler.postDelayed(new Runnable() { @Override public void run() {
             if (!alive || !resumed) { monitorRunning = false; return; }
             updateDashboard();
-            handler.postDelayed(this, clampInt(sp.getInt("monitor_interval", 2), 1, 10) * 1000L);
+            handler.postDelayed(this, clampInt(PerformanceEngine.safeInt(sp, "monitor_interval", 2), 1, 10) * 1000L);
         }}, 2000);
     }
     /** FPS counter only runs while the Tools tab (its only display) is
@@ -496,7 +871,7 @@ public class MainActivity extends Activity {
         lastGameScanAt = now;
         PackageManager pm = getPackageManager();
         LinkedHashMap<String, ApplicationInfo> byPkg = new LinkedHashMap<>();
-        Set<String> manual = sp.getStringSet("manual_games", new HashSet<>());
+        Set<String> manual = PerformanceEngine.safeStringSet(sp, "manual_games");
         // Samsung game tools (Perf Z, Game Tools, Game Home) are NOT games —
         // never list them, even if they declare the GAME category.
         java.util.Set<String> excluded = new java.util.HashSet<>(java.util.Arrays.asList(
@@ -537,7 +912,12 @@ public class MainActivity extends Activity {
     }
     private void tabGames() {
         title(Lang.t(this, "library"));
-        EditText search = new EditText(this); search.setHint("Cari game... (langsung tersaring saat mengetik)"); search.setTextColor(Ui.INK); search.setHintTextColor(Ui.MUTED);
+        EditText search = new EditText(this); search.setHint("🔎 Cari game... (langsung tersaring saat mengetik)"); search.setTextColor(Ui.INK); search.setHintTextColor(Ui.MUTED);
+        search.setBackground(Ui.inputBg(this));
+        search.setPadding(Ui.dp(this,16), Ui.dp(this,14), Ui.dp(this,16), Ui.dp(this,14));
+        search.setSingleLine(true);
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(-1, -2);
+        searchLp.setMargins(0, 0, 0, Ui.dp(this,12)); search.setLayoutParams(searchLp);
         search.setText(gameQuery);
         content.addView(search);
         gameListBox = new LinearLayout(this); gameListBox.setOrientation(LinearLayout.VERTICAL); content.addView(gameListBox);
@@ -555,6 +935,9 @@ public class MainActivity extends Activity {
         });
         LinearLayout addCard = Ui.card(this); addCard.addView(Ui.cardHeader(this, "Tambah Manual"));
         EditText addBox = new EditText(this); addBox.setHint("Package name (cth com.contoh.game)"); addBox.setTextColor(Ui.INK); addBox.setHintTextColor(Ui.MUTED);
+        addBox.setBackground(Ui.inputBg(this));
+        addBox.setPadding(Ui.dp(this,16), Ui.dp(this,13), Ui.dp(this,16), Ui.dp(this,13));
+        addBox.setSingleLine(true);
         addCard.addView(addBox);
         Button add = Ui.btnSmall(this, "Tambah Game Manual");
         add.setOnClickListener(v -> {
@@ -565,7 +948,7 @@ public class MainActivity extends Activity {
                     toast("Paket itu tidak punya launcher, tidak bisa dimainkan dari sini: " + pkg);
                     return;
                 }
-                Set<String> m = new HashSet<>(sp.getStringSet("manual_games", new HashSet<>())); m.add(pkg);
+                Set<String> m = new HashSet<>(PerformanceEngine.safeStringSet(sp, "manual_games")); m.add(pkg);
                 sp.edit().putStringSet("manual_games", m).apply(); scanGames(true); renderGames(); renderActionPanel(); toast("Ditambahkan: " + pkg);
             } catch (Exception e) { toast("Paket tidak ditemukan: " + pkg); }
         });
@@ -582,11 +965,13 @@ public class MainActivity extends Activity {
             final String pkg = ai.packageName; final String lbl = label;
             boolean sel = pkg.equals(selectedPkg);
             LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setBackground(sel ? Ui.bgStroke(Ui.CARD2, 16, Ui.ACCENT, 2, this) : Ui.bg(Ui.CARD, Ui.dp(this,16), 1));
-            row.setPadding(Ui.dp(this,12), Ui.dp(this,10), Ui.dp(this,12), Ui.dp(this,10));
-            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2); rp.setMargins(0, 0, 0, Ui.dp(this, 8)); row.setLayoutParams(rp);
+            row.setBackground(sel ? Ui.bgStroke(Ui.CARD2, 22, Ui.ACCENT, 2, this) : Ui.cardBg(this));
+            if (Build.VERSION.SDK_INT >= 21) row.setElevation(Ui.dp(this, sel ? 8 : 4));
+            row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+            row.setPadding(Ui.dp(this,14), Ui.dp(this,12), Ui.dp(this,14), Ui.dp(this,12));
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2); rp.setMargins(0, 0, 0, Ui.dp(this, 10)); row.setLayoutParams(rp);
             ImageView iv = new ImageView(this); try { iv.setImageDrawable(pm.getApplicationIcon(ai)); } catch (Exception ignored) {}
-            iv.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this,44), Ui.dp(this,44))); row.addView(iv);
+            iv.setLayoutParams(new LinearLayout.LayoutParams(Ui.dp(this,50), Ui.dp(this,50))); row.addView(iv);
             TextView tv = Ui.tv(this, "  " + label + (sel ? "  ✓ terpilih" : "") + "\n  " + ai.packageName, 13, sel ? Ui.ACCENT : Ui.INK, sel); row.addView(tv);
             // FEATURE_GAME_SELECT: tap = select only (highlight + action panel), explicit MAIN button launches
             row.setOnClickListener(v -> { selectedPkg = pkg; selectedLabel = lbl; renderGames(); renderActionPanel(); });
@@ -637,12 +1022,19 @@ public class MainActivity extends Activity {
             toast("Kecerahan khusus profil belum punya izin Ubah setelan sistem");
         }
         if (GameProfile.overlayEnabled(sp, pkg)) {
+            sp.edit().putBoolean("overlay_hidden_session", false).apply();
             if (Settings.canDrawOverlays(this)) OverlayService.start(this);
             else toast("Overlay profil game nyala, tapi izin overlay belum diberikan");
-        } else if (OverlayService.running) {
-            // Profile says no overlay for this game: stop it for the session.
-            // The global switch is untouched and syncs again back in the app.
-            OverlayService.stop(this);
+        } else {
+            // Profile says no visible overlay for this game: hide the chip
+            // but keep the service monitoring, so Auto-DND/brightness stay
+            // applied during play and restore when the game ends. Stopping
+            // the service here used to restore them instantly.
+            sp.edit().putBoolean("overlay_hidden_session", true).apply();
+            if (!OverlayService.running && Settings.canDrawOverlays(this)
+                    && (GameProfile.dndEnabled(sp, pkg) || GameProfile.brightnessEnabled(sp, pkg))) {
+                OverlayService.start(this);
+            }
         }
         if (sp.getBoolean("auto_boost", false)) {
             PerformanceEngine.boostAsync(this, GameProfile.effectiveMode(sp, pkg),
@@ -767,9 +1159,9 @@ public class MainActivity extends Activity {
             showGameProfile(pkg, label);
         });
         box.addView(reset);
-        if (sp.getStringSet("manual_games", new HashSet<>()).contains(pkg)) {
+        if (PerformanceEngine.safeStringSet(sp, "manual_games").contains(pkg)) {
             Button rm = Ui.btn(this, "Hapus dari Daftar Manual", false);
-            rm.setOnClickListener(v -> { Set<String> m = new HashSet<>(sp.getStringSet("manual_games", new HashSet<>())); m.remove(pkg); sp.edit().putStringSet("manual_games", m).apply();
+            rm.setOnClickListener(v -> { Set<String> m = new HashSet<>(PerformanceEngine.safeStringSet(sp, "manual_games")); m.remove(pkg); sp.edit().putStringSet("manual_games", m).apply();
                 if (pkg.equals(selectedPkg)) { selectedPkg = null; selectedLabel = null; }
                 scanGames(true); renderGames(); renderActionPanel();
                 toast("Dihapus dari daftar manual");
@@ -789,8 +1181,7 @@ public class MainActivity extends Activity {
     }
     private Switch themedSwitch(String text, boolean checked) {
         Switch s = new Switch(this); s.setText(Lang.tr(MainActivity.this, text)); s.setTextColor(Ui.INK); s.setTextSize(13); s.setChecked(checked);
-        s.setThumbTintList(Ui.switchThumbTint());
-        s.setTrackTintList(Ui.switchTrackTint());
+        Ui.styleSwitch(this, s);
         s.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6));
         return s;
     }
@@ -943,8 +1334,15 @@ public class MainActivity extends Activity {
     // ---------- TOOLS ----------
     private void tabTools() {
         title(Lang.t(this, "tools_title"));
+        // FEATURE_TOOLS_MAP_V290: Tools mapped in professional sections —
+        // Performa, Game Assist, Tools PUBG, Riwayat & Jaringan.
+        content.addView(Ui.sectionTitle(this, Lang.tr(this, "⚡ Performa")));
         buildBoostCard();
+        content.addView(Ui.sectionTitle(this, Lang.tr(this, "🎮 Game Assist")));
         buildGameAssist();
+        content.addView(Ui.sectionTitle(this, Lang.tr(this, "🎯 Tools PUBG Mobile Flash")));
+        buildPubgTools();
+        content.addView(Ui.sectionTitle(this, Lang.tr(this, "📊 Riwayat & Jaringan")));
         buildSessionHistory();
         LinearLayout pingCard = Ui.card(this); pingCard.addView(Ui.cardHeader(this, "Tes Ping Jaringan"));
         TextView pingOut = Ui.tv(this, "Belum dites.", 13, Ui.INK, false); pingCard.addView(pingOut);
@@ -1012,8 +1410,7 @@ public class MainActivity extends Activity {
     private Switch assistSwitch(LinearLayout parent, String label, String key, boolean def) {
         Switch s = new Switch(this); s.setText(Lang.tr(MainActivity.this, label)); s.setTextColor(Ui.INK); s.setTextSize(13);
         s.setChecked(sp.getBoolean(key, def));
-        s.setThumbTintList(Ui.switchThumbTint());
-        s.setTrackTintList(Ui.switchTrackTint());
+        Ui.styleSwitch(this, s);
         s.setPadding(0, Ui.dp(this, 5), 0, Ui.dp(this, 5));
         s.setOnCheckedChangeListener((bv, on) -> sp.edit().putBoolean(key, on).apply());
         parent.addView(s); return s;
@@ -1051,6 +1448,43 @@ public class MainActivity extends Activity {
             public void onProgressChanged(SeekBar s, int v, boolean u) { sizeLabel.setText(Lang.tr(MainActivity.this, "Ukuran crosshair: ") + (v + 8) + " dp"); if (u) sp.edit().putInt("assist_cross_size", v + 8).apply(); }
             public void onStartTrackingTouch(SeekBar s) {} public void onStopTrackingTouch(SeekBar s) {} });
         card.addView(sizeBar);
+        // Edit posisi crosshair: geser dari tengah layar (dp), live di overlay.
+        card.addView(Ui.tv(this, "Edit posisi crosshair (geser dari tengah):", 12, Ui.MUTED, false));
+        final TextView dxLabel = Ui.tv(this, "", 12, Ui.MUTED, false); card.addView(dxLabel);
+        SeekBar dxBar = new SeekBar(this); dxBar.setMax(120);
+        dxBar.setProgress(clampInt(sp.getInt("assist_cross_dx", 0), -60, 60) + 60);
+        dxLabel.setText(Lang.tr(MainActivity.this, "Geser kiri–kanan: ")
+            + clampInt(sp.getInt("assist_cross_dx", 0), -60, 60) + " dp");
+        dxBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        dxBar.setThumbTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        dxBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean u) {
+                dxLabel.setText(Lang.tr(MainActivity.this, "Geser kiri–kanan: ") + (v - 60) + " dp");
+                if (u) sp.edit().putInt("assist_cross_dx", v - 60).apply();
+            }
+            public void onStartTrackingTouch(SeekBar sb) {} public void onStopTrackingTouch(SeekBar sb) {} });
+        card.addView(dxBar);
+        final TextView dyLabel = Ui.tv(this, "", 12, Ui.MUTED, false); card.addView(dyLabel);
+        SeekBar dyBar = new SeekBar(this); dyBar.setMax(120);
+        dyBar.setProgress(clampInt(sp.getInt("assist_cross_dy", 0), -60, 60) + 60);
+        dyLabel.setText(Lang.tr(MainActivity.this, "Geser atas–bawah: ")
+            + clampInt(sp.getInt("assist_cross_dy", 0), -60, 60) + " dp");
+        dyBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        dyBar.setThumbTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        dyBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean u) {
+                dyLabel.setText(Lang.tr(MainActivity.this, "Geser atas–bawah: ") + (v - 60) + " dp");
+                if (u) sp.edit().putInt("assist_cross_dy", v - 60).apply();
+            }
+            public void onStartTrackingTouch(SeekBar sb) {} public void onStopTrackingTouch(SeekBar sb) {} });
+        card.addView(dyBar);
+        Button crossReset = Ui.btnSmall(this, "Reset posisi crosshair ke tengah");
+        crossReset.setOnClickListener(v -> {
+            sp.edit().putInt("assist_cross_dx", 0).putInt("assist_cross_dy", 0).apply();
+            dxBar.setProgress(60); dyBar.setProgress(60);
+            toast("Posisi crosshair direset ke tengah");
+        });
+        card.addView(crossReset);
     }
 
     private void buildGameAssist() {
@@ -1068,11 +1502,11 @@ public class MainActivity extends Activity {
         // FEATURE_CHIP_STYLES pickers: look, layout, position — applied live
         card.addView(Ui.tv(this, "Gaya tampilan chip overlay:", 12, Ui.MUTED, false));
         final LinearLayout stylePick = new LinearLayout(this); stylePick.setOrientation(LinearLayout.VERTICAL); card.addView(stylePick);
-        final String[] styleNames = {"Klasik", "Minimal", "Neon", "Kaca", "Kotak"};
+        final String[] styleNames = {"Klasik", "Minimal", "Neon", "Kaca", "Kotak", "Lingkaran", "Diagonal"};
         final Runnable[] renderStyle = new Runnable[1];
         renderStyle[0] = () -> {
             stylePick.removeAllViews();
-            stylePick.addView(Ui.chipGrid(this, styleNames, clampInt(sp.getInt("chip_style", 0), 0, 4),
+            stylePick.addView(Ui.chipGrid(this, styleNames, clampInt(sp.getInt("chip_style", 0), 0, 6),
                 idx -> { sp.edit().putInt("chip_style", idx).apply(); renderStyle[0].run(); }));
         };
         renderStyle[0].run();
@@ -1088,20 +1522,104 @@ public class MainActivity extends Activity {
         renderLayout[0].run();
         card.addView(Ui.tv(this, "Posisi awal chip:", 12, Ui.MUTED, false));
         final LinearLayout posPick = new LinearLayout(this); posPick.setOrientation(LinearLayout.VERTICAL); card.addView(posPick);
-        final String[] posNames = {"Kiri Atas", "Tengah Atas", "Kanan Atas"};
+        final String[] posNames = {"Kiri Atas", "Tengah Atas", "Kanan Atas", "Bebas"};
         final Runnable[] renderPos = new Runnable[1];
         renderPos[0] = () -> {
             posPick.removeAllViews();
-            posPick.addView(Ui.chipGrid(this, posNames, clampInt(sp.getInt("chip_pos", 0), 0, 2),
+            posPick.addView(Ui.chipGrid(this, posNames, clampInt(sp.getInt("chip_pos", 0), 0, 3),
                 idx -> { sp.edit().putInt("chip_pos", idx).apply(); renderPos[0].run(); }));
         };
         renderPos[0].run();
+        card.addView(Ui.tv(this, "Edit posisi chip: geser chip overlay langsung di layar, atau atur persisnya di sini (otomatis jadi posisi Bebas dan tersimpan).", 11, Ui.MUTED, false));
+        final android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        final TextView chipXLabel = Ui.tv(this, "", 12, Ui.MUTED, false); card.addView(chipXLabel);
+        SeekBar chipXBar = new SeekBar(this); chipXBar.setMax(90);
+        int curXPct = dm.widthPixels > 0 ? clampInt(Math.round(sp.getInt("chip_custom_x", 24) * 100f / dm.widthPixels), 0, 90) : 0;
+        chipXBar.setProgress(curXPct);
+        chipXLabel.setText(Lang.tr(MainActivity.this, "Posisi chip mendatar: ") + curXPct + "%");
+        chipXBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        chipXBar.setThumbTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        chipXBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean u) {
+                chipXLabel.setText(Lang.tr(MainActivity.this, "Posisi chip mendatar: ") + v + "%");
+                if (u) {
+                    sp.edit().putInt("chip_pos", 3)
+                        .putInt("chip_custom_x", Math.round(dm.widthPixels * v / 100f)).apply();
+                    renderPos[0].run();
+                }
+            }
+            public void onStartTrackingTouch(SeekBar sb) {} public void onStopTrackingTouch(SeekBar sb) {} });
+        card.addView(chipXBar);
+        final TextView chipYLabel = Ui.tv(this, "", 12, Ui.MUTED, false); card.addView(chipYLabel);
+        SeekBar chipYBar = new SeekBar(this); chipYBar.setMax(90);
+        int curYPct = dm.heightPixels > 0 ? clampInt(Math.round(sp.getInt("chip_custom_y", 120) * 100f / dm.heightPixels), 0, 90) : 0;
+        chipYBar.setProgress(curYPct);
+        chipYLabel.setText(Lang.tr(MainActivity.this, "Posisi chip tegak: ") + curYPct + "%");
+        chipYBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        chipYBar.setThumbTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        chipYBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean u) {
+                chipYLabel.setText(Lang.tr(MainActivity.this, "Posisi chip tegak: ") + v + "%");
+                if (u) {
+                    sp.edit().putInt("chip_pos", 3)
+                        .putInt("chip_custom_y", Math.round(dm.heightPixels * v / 100f)).apply();
+                    renderPos[0].run();
+                }
+            }
+            public void onStartTrackingTouch(SeekBar sb) {} public void onStopTrackingTouch(SeekBar sb) {} });
+        card.addView(chipYBar);
+
+        // FEATURE_DOUBLE_TAP_ASSIST: double-tap the chip = chosen action.
+        Ui.gap(card, this, 8);
+        card.addView(Ui.tv(this, "👆👆 Dobel Klik Chip — Double Tap Assist", 13, Ui.INK, true));
+        card.addView(Ui.tv(this, "Ketuk chip dua kali untuk menjalankan aksi pilihanmu tanpa membuka panel. Satu ketuk tetap membuka panel cepat (menunggu sebentar sesuai kecepatan klik). Ini gestur untuk fitur GameSpaceX sendiri — bukan auto-click ke dalam game, jadi aman untuk akunmu.", 11, Ui.MUTED, false));
+        assistSwitch(card, "Dobel klik chip overlay aktif", "dtap_on", false);
+        card.addView(Ui.tv(this, "Aksi dobel klik:", 12, Ui.MUTED, false));
+        final LinearLayout dtapPick = new LinearLayout(this); dtapPick.setOrientation(LinearLayout.VERTICAL); card.addView(dtapPick);
+        final String[] dtapNames = {"⚡ Boost Cepat", "📸 Screenshot", "⏺ Rekam / Stop", "⚑ Tandai Momen", "🎯 Mode Match"};
+        final Runnable[] renderDtap = new Runnable[1];
+        renderDtap[0] = () -> {
+            dtapPick.removeAllViews();
+            dtapPick.addView(Ui.chipGrid(this, dtapNames, clampInt(sp.getInt("dtap_action", 0), 0, 4),
+                idx -> { sp.edit().putInt("dtap_action", idx).apply(); renderDtap[0].run(); }));
+        };
+        renderDtap[0].run();
+        final TextView dtapSpeedLabel = Ui.tv(this, "", 12, Ui.MUTED, false); card.addView(dtapSpeedLabel);
+        SeekBar dtapSpeed = new SeekBar(this); dtapSpeed.setMax(42);
+        int curInterval = clampInt(sp.getInt("dtap_interval", 320), 180, 600);
+        dtapSpeed.setProgress((curInterval - 180) / 10);
+        dtapSpeedLabel.setText(Lang.tr(MainActivity.this, "Kecepatan klik (jendela dobel klik): ") + curInterval + " ms");
+        dtapSpeed.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        dtapSpeed.setThumbTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
+        dtapSpeed.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar sb, int v, boolean u) {
+                int ms = 180 + v * 10;
+                dtapSpeedLabel.setText(Lang.tr(MainActivity.this, "Kecepatan klik (jendela dobel klik): ") + ms + " ms");
+                if (u) sp.edit().putInt("dtap_interval", ms).apply();
+            }
+            public void onStartTrackingTouch(SeekBar sb) {} public void onStopTrackingTouch(SeekBar sb) {} });
+        card.addView(dtapSpeed);
+        card.addView(Ui.tv(this, "Makin kecil ms = harus klik makin cepat, panel makin sigap. Makin besar ms = lebih santai, panel menunggu lebih lama. 320 ms adalah titik tengah yang nyaman.", 11, Ui.MUTED, false));
+        final long[] testFirstTap = {0};
+        Button dtapTest = Ui.btn(this, "👆👆 Tes Dobel Klik di Sini", false);
+        dtapTest.setOnClickListener(v -> {
+            long now = System.currentTimeMillis();
+            int interval = clampInt(sp.getInt("dtap_interval", 320), 180, 600);
+            if (testFirstTap[0] > 0 && now - testFirstTap[0] <= interval) {
+                toast(Lang.tr(MainActivity.this, "Dobel klik terdeteksi: ") + (now - testFirstTap[0]) + " ms ✔");
+                testFirstTap[0] = 0;
+            } else {
+                testFirstTap[0] = now;
+                toast("Satu klik… klik sekali lagi yang cepat");
+            }
+        });
+        card.addView(dtapTest);
         assistSwitch(card, "Penampil FPS di chip overlay", "assist_fps", false);
         card.addView(Ui.tv(this, "FPS di overlay = laju frame layar yang terukur dari overlay (mengikuti vsync layar, mis. ±60 di mode Standar / ±90 di mode Tinggi). Untuk FPS yang mengikuti gerak game-nya sendiri, pakai saklar analisis layar di bawah.", 11, Ui.MUTED, false));
         // FEATURE_FPS_GAME_ANALYSIS switch: starts/stops the capture-based measurer
         Switch fpsGameSw = new Switch(this); fpsGameSw.setText(Lang.tr(MainActivity.this, "FPS internal game — analisis layar (tanpa root)")); fpsGameSw.setTextColor(Ui.INK); fpsGameSw.setTextSize(13);
         fpsGameSw.setChecked(sp.getBoolean("assist_fps_game", false));
-        fpsGameSw.setThumbTintList(Ui.switchThumbTint()); fpsGameSw.setTrackTintList(Ui.switchTrackTint());
+        Ui.styleSwitch(this, fpsGameSw);
         fpsGameSw.setPadding(0, Ui.dp(this, 5), 0, Ui.dp(this, 5));
         fpsGameSw.setOnCheckedChangeListener((bv, on) -> {
             sp.edit().putBoolean("assist_fps_game", on).apply();
@@ -1149,7 +1667,7 @@ public class MainActivity extends Activity {
         // FEATURE_ROTATION_LOCK (applies immediately, needs write-settings grant)
         Switch rotSw = new Switch(this); rotSw.setText(Lang.tr(MainActivity.this, "Kunci rotasi layar di orientasi sekarang")); rotSw.setTextColor(Ui.INK); rotSw.setTextSize(13);
         rotSw.setChecked(sp.getBoolean("assist_rotlock", false));
-        rotSw.setThumbTintList(Ui.switchThumbTint()); rotSw.setTrackTintList(Ui.switchTrackTint());
+        Ui.styleSwitch(this, rotSw);
         rotSw.setPadding(0, Ui.dp(this, 5), 0, Ui.dp(this, 5));
         rotSw.setOnCheckedChangeListener((bv, on) -> {
             if (!Settings.System.canWrite(this)) {
@@ -1185,8 +1703,8 @@ public class MainActivity extends Activity {
         e.setHint(hint); e.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
         if (value > 0) e.setText(String.valueOf(value));
         e.setTextColor(Ui.INK); e.setHintTextColor(Ui.MUTED); e.setTextSize(13); e.setSingleLine(true);
-        e.setBackground(Ui.bg(Ui.CARD2, Ui.dp(this, 8), 1));
-        e.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
+        e.setBackground(Ui.inputBg(this));
+        e.setPadding(Ui.dp(this, 14), Ui.dp(this, 11), Ui.dp(this, 14), Ui.dp(this, 11));
         return e;
     }
     private int parseNum(android.widget.EditText e, int def) {
@@ -1197,18 +1715,18 @@ public class MainActivity extends Activity {
      *  space where each game gets its own profile and tools. The first
      *  profile is PUBG Mobile Flash (renamed from the PUBG tab on user order
      *  so future game profiles can live here too). */
-    private void tabMode() {
-        title(Lang.t(this, "mode_title"));
+    private void buildPubgTools() {
         LinearLayout hero = new LinearLayout(this); hero.setOrientation(LinearLayout.VERTICAL);
-        hero.setBackground(Ui.headerBg(this));
-        hero.setPadding(Ui.dp(this,16), Ui.dp(this,14), Ui.dp(this,16), Ui.dp(this,14));
-        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-1, -2); hp.setMargins(0, 0, 0, Ui.dp(this,12)); hero.setLayoutParams(hp);
-        hero.addView(Ui.tv(this, "🎮 MODE — PROFIL GAME", 19, Ui.ACCENT, true));
-        hero.addView(Ui.tv(this, "Ruang profil game: setiap game punya tools khususnya sendiri di sini. Profil aktif saat ini: PUBG Mobile Flash.", 12, Ui.MUTED, false));
+        hero.setBackground(Ui.heroBg(this));
+        if (Build.VERSION.SDK_INT >= 21) hero.setElevation(Ui.dp(this, 8));
+        hero.setPadding(Ui.dp(this,18), Ui.dp(this,16), Ui.dp(this,18), Ui.dp(this,16));
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(-1, -2); hp.setMargins(0, 0, 0, Ui.dp(this,14)); hero.setLayoutParams(hp);
+        hero.addView(Ui.tv(this, "🎯 PUBG MOBILE FLASH", 19, Ui.ACCENT, true));
+        hero.addView(Ui.tv(this, "Tools khusus PUBG Mobile Flash: crosshair, timer zona, saran rotasi, kompas, panduan granat, Mode Match, statistik, sensitivitas, ping Asia, dan X Capture.", 12, Ui.MUTED, false));
         boolean mmOn = sp.getBoolean("pubg_match", false);
         String[] mapNames = {"Erangel", "Miramar", "Livik"};
         String mapName = mapNames[clampInt(sp.getInt("pubg_zone_map", 0), 0, mapNames.length - 1)];
-        String pingHost = sp.getString("pubg_ping_host", "");
+        String pingHost = PerformanceEngine.safeString(sp, "pubg_ping_host", "");
         String pingLbl = pingHost.isEmpty() ? "Ping Asia: belum dites" : "Ping: " + pingHost.replace("s3.", "").replace(".amazonaws.com", "");
         hero.addView(Ui.pill(this, (mmOn ? "Mode Match AKTIF" : "Mode Match mati") + "  •  Map: " + mapName + "  •  " + pingLbl));
         content.addView(hero);
@@ -1232,7 +1750,7 @@ public class MainActivity extends Activity {
         final Runnable[] renderMoments = new Runnable[1];
         renderMoments[0] = () -> {
             momentBox.removeAllViews();
-            String log = sp.getString("moment_log", "");
+            String log = PerformanceEngine.safeString(sp, "moment_log", "");
             java.util.ArrayList<String> entries = new java.util.ArrayList<>();
             if (!log.isEmpty()) for (String e : log.split(";")) if (!e.isEmpty()) entries.add(e);
             momentBox.addView(Ui.tv(this, "Daftar Momen (" + entries.size() + "):", 12, Ui.MUTED, false));
@@ -1284,7 +1802,7 @@ public class MainActivity extends Activity {
                 OverlayService.start(this);
             }
             OverlayService.applyMatchMode(this, sp, on);
-            showTab(3);
+            showTab(2);
         });
         card.addView(mmBtn);
         // FEATURE_TILE_MATCH hint
@@ -1308,7 +1826,7 @@ public class MainActivity extends Activity {
         zoneBtn.setOnClickListener(v -> {
             if (sp.getLong("pubg_zone_start", 0) > 0) sp.edit().putLong("pubg_zone_start", 0).apply();
             else sp.edit().putLong("pubg_zone_start", System.currentTimeMillis()).apply();
-            showTab(3);
+            showTab(2);
         });
         card.addView(zoneBtn);
         // FEATURE_ZONE_ADVICE preview in the Mode tab
@@ -1337,11 +1855,11 @@ public class MainActivity extends Activity {
         form.addView(killF, kp);
         card.addView(form);
         final Switch wwcdSw = new Switch(this); wwcdSw.setText("Chicken Dinner (WWCD)"); wwcdSw.setTextColor(Ui.INK); wwcdSw.setTextSize(13);
-        wwcdSw.setThumbTintList(Ui.switchThumbTint()); wwcdSw.setTrackTintList(Ui.switchTrackTint());
+        Ui.styleSwitch(this, wwcdSw);
         card.addView(wwcdSw);
         final Runnable[] renderStats = new Runnable[1];
         renderStats[0] = () -> {
-            String log = sp.getString("pubg_match_log", "");
+            String log = PerformanceEngine.safeString(sp, "pubg_match_log", "");
             int n = 0, kills = 0, rankSum = 0, ww = 0;
             if (!log.isEmpty()) for (String e : log.split(";")) {
                 if (e.isEmpty()) continue;
@@ -1360,9 +1878,19 @@ public class MainActivity extends Activity {
                 android.widget.Toast.makeText(this, Lang.tr(MainActivity.this, "Isi peringkat 1–100 dan kill 0–99 dulu"), android.widget.Toast.LENGTH_SHORT).show();
                 return;
             }
-            String old = sp.getString("pubg_match_log", "");
+            String old = PerformanceEngine.safeString(sp, "pubg_match_log", "");
             String entry = System.currentTimeMillis() + "|" + rank + "|" + kills + "|" + (wwcdSw.isChecked() ? "1" : "0");
-            sp.edit().putString("pubg_match_log", old.isEmpty() ? entry : old + ";" + entry).apply();
+            String joined = old.isEmpty() ? entry : old + ";" + entry;
+            String[] parts = joined.split(";");
+            if (parts.length > 200) {
+                StringBuilder keep = new StringBuilder();
+                for (int i = parts.length - 200; i < parts.length; i++) {
+                    if (keep.length() > 0) keep.append(";");
+                    keep.append(parts[i]);
+                }
+                joined = keep.toString();
+            }
+            sp.edit().putString("pubg_match_log", joined).apply();
             rankF.setText(""); killF.setText(""); wwcdSw.setChecked(false);
             renderStats[0].run();
             android.widget.Toast.makeText(this, Lang.tr(MainActivity.this, "📊 Hasil match tersimpan"), android.widget.Toast.LENGTH_SHORT).show();
@@ -1447,7 +1975,7 @@ public class MainActivity extends Activity {
 
     private void buildSessionHistory() {
         LinearLayout card = Ui.card(this); card.addView(Ui.cardHeader(this, "Riwayat Sesi Main (overlay)"));
-        String log = sp.getString("session_log", "");
+        String log = PerformanceEngine.safeString(sp, "session_log", "");
         if (log.isEmpty()) {
             card.addView(Ui.tv(this, "Belum ada sesi tercatat. Sesi dicatat otomatis setiap overlay dimatikan setelah dipakai >5 detik; game terakhir yang kamu jalankan dari GameSpaceX ikut tercatat.", 12, Ui.MUTED, false));
         } else {
@@ -1558,7 +2086,7 @@ public class MainActivity extends Activity {
     private void showSensors() {
         SensorManager sm = (SensorManager) getSystemService(SENSOR_SERVICE);
         StringBuilder sb = new StringBuilder();
-        for (Sensor s : sm.getSensorList(Sensor.TYPE_ALL)) sb.append("• ").append(s.getName()).append(" (").append(s.getVendor()).append(")\n");
+        if (sm != null) for (Sensor s : sm.getSensorList(Sensor.TYPE_ALL)) sb.append("• ").append(s.getName()).append(" (").append(s.getVendor()).append(")\n");
         new AlertDialog.Builder(this).setTitle("Sensor Perangkat").setMessage(sb.length() == 0 ? "Tidak ada sensor terbaca." : sb.toString()).setPositiveButton("Tutup", null).show();
     }
     private boolean hasUsageAccess() {
@@ -1574,6 +2102,7 @@ public class MainActivity extends Activity {
             ((LinearLayout) out.getParent()).addView(b); return;
         }
         UsageStatsManager usm = (UsageStatsManager) getSystemService(USAGE_STATS_SERVICE);
+        if (usm == null) { out.setText("Data waktu main tidak terbaca di HP ini."); return; }
         java.util.Calendar cal = java.util.Calendar.getInstance(); cal.set(java.util.Calendar.HOUR_OF_DAY, 0); cal.set(java.util.Calendar.MINUTE, 0); cal.set(java.util.Calendar.SECOND, 0); cal.set(java.util.Calendar.MILLISECOND, 0);
         List<UsageStats> stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, cal.getTimeInMillis(), System.currentTimeMillis());
         scanGames(); // cached; no full rescan just to render Tools
@@ -1599,15 +2128,18 @@ public class MainActivity extends Activity {
     // ---------- SETTINGS ----------
     private void tabSettings() {
         title(Lang.t(this, "settings_title"));
+        // FEATURE_SETTINGS_MAP_V290: settings mapped in professional sections.
+        content.addView(Ui.sectionTitle(this, Lang.tr(this, "🌐 Bahasa & Tampilan")));
         // FEATURE_I18N: world-language picker (rebuilds the shell like the accent picker)
         LinearLayout langCard = Ui.card(this); langCard.addView(Ui.cardHeader(this, "🌐 " + Lang.t(this, "language")));
         LinearLayout langChips = new LinearLayout(this); langChips.setOrientation(LinearLayout.VERTICAL);
         int curLang = java.util.Arrays.asList(Lang.CODES).indexOf(Lang.cur(this));
         langChips.addView(Ui.chipGrid(this, Lang.NAMES, curLang < 0 ? 0 : curLang,
-            idx -> { Lang.setCur(this, Lang.CODES[idx]); buildShell(); showTab(4); }));
+            idx -> { Lang.setCur(this, Lang.CODES[idx]); buildShell(); showTab(3); }));
         langCard.addView(langChips);
         langCard.addView(Ui.tv(this, Lang.t(this, "lang_note"), 11, Ui.MUTED, false));
         content.addView(langCard);
+        content.addView(Ui.sectionTitle(this, Lang.tr(this, "⚡ Performa & Monitoring")));
         // Global performance profile: a real preset in PerformanceEngine v2
         // (monitoring + overlay refresh + default boost mode move together).
         LinearLayout prof = Ui.card(this); prof.addView(Ui.cardHeader(this, Lang.t(this, "perf_profile")));
@@ -1626,7 +2158,7 @@ public class MainActivity extends Activity {
                 PerformanceEngine.applyGlobalProfile(this, idx);
                 boostSel = PerformanceEngine.clampMode(sp.getInt("boost_level", 1));
                 toast(Lang.tr(this, "Profil diterapkan: ") + Lang.tr(this, profiles[idx]));
-                showTab(4);
+                showTab(3);
             }));
             Button adaptive = Ui.chip(this, Lang.t(this, "lvl_adaptive") + "  ⚡",
                 cur == PerformanceEngine.PROFILE_ADAPTIVE);
@@ -1636,7 +2168,7 @@ public class MainActivity extends Activity {
                 PerformanceEngine.applyGlobalProfile(this, PerformanceEngine.PROFILE_ADAPTIVE);
                 boostSel = PerformanceEngine.MODE_ADAPTIVE;
                 toast(Lang.tr(this, "Profil diterapkan: ") + Lang.t(this, "lvl_adaptive"));
-                showTab(4);
+                showTab(3);
             });
             profChips.addView(adaptive);
         };
@@ -1646,8 +2178,8 @@ public class MainActivity extends Activity {
 
         LinearLayout mon = Ui.card(this); mon.addView(Ui.cardHeader(this, Lang.t(this, "monitoring")));
         final TextView ivLabel = Ui.tv(this, "", 13, Ui.INK, false); mon.addView(ivLabel);
-        SeekBar iv = new SeekBar(this); iv.setMax(9); iv.setProgress(clampInt(sp.getInt("monitor_interval", 2), 1, 10) - 1);
-        ivLabel.setText(Lang.tr(MainActivity.this, "Interval monitoring (detik): ") + clampInt(sp.getInt("monitor_interval", 2), 1, 10));
+        SeekBar iv = new SeekBar(this); iv.setMax(9); iv.setProgress(clampInt(PerformanceEngine.safeInt(sp, "monitor_interval", 2), 1, 10) - 1);
+        ivLabel.setText(Lang.tr(MainActivity.this, "Interval monitoring (detik): ") + clampInt(PerformanceEngine.safeInt(sp, "monitor_interval", 2), 1, 10));
         iv.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int v, boolean u) { ivLabel.setText(Lang.tr(MainActivity.this, "Interval monitoring (detik): ") + (v + 1)); if (u) sp.edit().putInt("monitor_interval", v + 1).apply(); }
             public void onStartTrackingTouch(SeekBar s) {} public void onStopTrackingTouch(SeekBar s) {} });
@@ -1660,9 +2192,10 @@ public class MainActivity extends Activity {
             public void onStartTrackingTouch(SeekBar s) {} public void onStopTrackingTouch(SeekBar s) {} });
         mon.addView(tw); content.addView(mon);
 
+        content.addView(Ui.sectionTitle(this, Lang.tr(this, "🖥 Overlay & Auto Boost")));
         LinearLayout ov = Ui.card(this); ov.addView(Ui.cardHeader(this, Lang.t(this, "overlay_mode")));
         Switch ovSw = new Switch(this); ovSw.setText(Lang.t(this, "overlay_on")); ovSw.setTextColor(Ui.INK); ovSw.setChecked(sp.getBoolean("overlay_on", false));
-        ovSw.setThumbTintList(Ui.switchThumbTint()); ovSw.setTrackTintList(Ui.switchTrackTint());
+        Ui.styleSwitch(this, ovSw);
         ovSw.setOnCheckedChangeListener((bv, on) -> { sp.edit().putBoolean("overlay_on", on).apply();
             if (on) { if (!Settings.canDrawOverlays(this)) { toast("Berikan izin tampil di atas aplikasi lain dulu"); settingsDirtyOnResume = true; startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))); } else OverlayService.start(this); }
             else OverlayService.stop(this); }); ov.addView(ovSw);
@@ -1679,16 +2212,47 @@ public class MainActivity extends Activity {
         sz.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int v, boolean u) { szLabel.setText(Lang.tr(MainActivity.this, "Ukuran teks overlay: ") + (v + 10)); if (u) sp.edit().putInt("overlay_size", v + 10).apply(); }
             public void onStartTrackingTouch(SeekBar s) {} public void onStopTrackingTouch(SeekBar s) {} });
-        ov.addView(sz); content.addView(ov);
+        ov.addView(sz);
+        // FEATURE_CHIP_RING_SIZE_V295 + FEATURE_RING_SIZE_SETTINGS_V297: ring
+        // diameter slider moved from Tools to Settings > Overlay & Auto
+        // Boost, bottom of the Overlay Mode Game card (user order).
+        final TextView ringSizeLabel = Ui.tv(this, "", 13, Ui.INK, false);
+        ov.addView(ringSizeLabel);
+        SeekBar ringSizeBar = new SeekBar(this); ringSizeBar.setMax(30);
+        ringSizeBar.setProgress(clampInt(sp.getInt("chip_ring_size", 32), 26, 56) - 26);
+        Runnable ringSizeText = () -> ringSizeLabel.setText(Lang.tr(this,
+            "Ukuran lingkaran chip (gaya Lingkaran): ")
+            + clampInt(sp.getInt("chip_ring_size", 32), 26, 56) + " dp");
+        ringSizeText.run();
+        ringSizeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar b, int v, boolean u) {
+                if (!u) return;
+                sp.edit().putInt("chip_ring_size", 26 + v).apply();
+                ringSizeText.run();
+            }
+            public void onStartTrackingTouch(SeekBar b) {}
+            public void onStopTrackingTouch(SeekBar b) {}
+        });
+        ov.addView(ringSizeBar);
+        content.addView(ov);
 
-        Switch ab = new Switch(this); ab.setText(Lang.tr(MainActivity.this, "Auto-boost sebelum meluncurkan game (level profil game, atau global bila Ikuti Global)")); ab.setTextColor(Ui.INK);
-        ab.setThumbTintList(Ui.switchThumbTint()); ab.setTrackTintList(Ui.switchTrackTint());
-        ab.setChecked(sp.getBoolean("auto_boost", false)); ab.setOnCheckedChangeListener((bv, on) -> sp.edit().putBoolean("auto_boost", on).apply()); content.addView(ab);
-
+        // FEATURE_AUTO_BOOST_CARD_V264: auto-boost switches live in their
+        // own card, mapped like Overlay Mode Game / Tema Aksen / Pusat Izin.
+        LinearLayout abCard = Ui.card(this);
+        abCard.addView(Ui.cardHeader(this, "⚡ Auto Boost"));
+        Switch ab = new Switch(this); ab.setText(Lang.tr(MainActivity.this, "Auto-boost sebelum meluncurkan game (level profil game, atau global bila Ikuti Global)")); ab.setTextColor(Ui.INK); ab.setTextSize(13);
+        Ui.styleSwitch(this, ab);
+        ab.setChecked(sp.getBoolean("auto_boost", false)); ab.setOnCheckedChangeListener((bv, on) -> sp.edit().putBoolean("auto_boost", on).apply()); abCard.addView(ab);
+        View abDiv = new View(this);
+        abDiv.setBackgroundColor(android.graphics.Color.argb(70, 80, 140, 220));
+        LinearLayout.LayoutParams abDivLp = new LinearLayout.LayoutParams(-1, Ui.dp(this,1));
+        abDivLp.setMargins(0, Ui.dp(this,10), 0, Ui.dp(this,10)); abDiv.setLayoutParams(abDivLp);
+        abCard.addView(abDiv);
         // FEATURE_AUTO_BOOST_FG switch
-        Switch abf = new Switch(this); abf.setText(Lang.tr(MainActivity.this, "Boost otomatis saat game terdeteksi di layar (dari ikon mana pun, sekali per sesi game — perlu overlay aktif & Akses Penggunaan)")); abf.setTextColor(Ui.INK);
-        abf.setThumbTintList(Ui.switchThumbTint()); abf.setTrackTintList(Ui.switchTrackTint());
-        abf.setChecked(sp.getBoolean("auto_boost_fg", false)); abf.setOnCheckedChangeListener((bv, on) -> sp.edit().putBoolean("auto_boost_fg", on).apply()); content.addView(abf);
+        Switch abf = new Switch(this); abf.setText(Lang.tr(MainActivity.this, "Boost otomatis saat game terdeteksi di layar (dari ikon mana pun, sekali per sesi game — perlu overlay aktif & Akses Penggunaan)")); abf.setTextColor(Ui.INK); abf.setTextSize(13);
+        Ui.styleSwitch(this, abf);
+        abf.setChecked(sp.getBoolean("auto_boost_fg", false)); abf.setOnCheckedChangeListener((bv, on) -> sp.edit().putBoolean("auto_boost_fg", on).apply()); abCard.addView(abf);
+        content.addView(abCard);
 
         // Theme accent: chips; changing accent rebuilds the ENTIRE shell (header, nav, current tab)
         // so no primary button keeps a stale accent color (bug fix v1.1.0).
@@ -1696,11 +2260,12 @@ public class MainActivity extends Activity {
         LinearLayout themeChips = new LinearLayout(this); themeChips.setOrientation(LinearLayout.VERTICAL);
         String[] accents = {"cyan", "biru", "ungu"};
         String[] accentLabels = {"Cyan", "Biru", "Ungu"};
-        int accentIdx = java.util.Arrays.asList(accents).indexOf(sp.getString("accent", "cyan"));
+        int accentIdx = java.util.Arrays.asList(accents).indexOf(PerformanceEngine.safeString(sp, "accent", "cyan"));
         themeChips.addView(Ui.chipGrid(this, accentLabels, accentIdx < 0 ? 0 : accentIdx,
-            idx -> { sp.edit().putString("accent", accents[idx]).apply(); Ui.applyAccent(accents[idx]); buildShell(); showTab(4); }));
+            idx -> { sp.edit().putString("accent", accents[idx]).apply(); Ui.applyAccent(accents[idx]); buildShell(); showTab(3); }));
         theme.addView(themeChips); content.addView(theme);
 
+        content.addView(Ui.sectionTitle(this, Lang.tr(this, "🔐 Izin & Tautan")));
         LinearLayout perm = Ui.card(this); perm.addView(Ui.cardHeader(this, Lang.t(this, "permissions")));
         perm.addView(Ui.tv(this, "Overlay: " + (Settings.canDrawOverlays(this) ? Lang.tr(MainActivity.this, "diberikan") : Lang.tr(MainActivity.this, "belum")) + Lang.tr(MainActivity.this, "  •  Akses penggunaan: ") + (hasUsageAccess() ? Lang.tr(MainActivity.this, "diberikan") : Lang.tr(MainActivity.this, "belum")), 12, Ui.MUTED, false));
         addLink(perm, "Izin Overlay (tampil di atas aplikasi)", new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
@@ -1709,7 +2274,7 @@ public class MainActivity extends Activity {
         addLink(perm, "Ubah Setelan Sistem (kecerahan profil & kunci rotasi)", new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName())));
         Button bat = Ui.btnSmall(this, "Minta Pengecualian Optimasi Baterai");
         bat.setOnClickListener(v -> { PowerManager pm2 = (PowerManager) getSystemService(POWER_SERVICE);
-            if (pm2.isIgnoringBatteryOptimizations(getPackageName())) toast("Sudah dikecualikan dari optimasi baterai");
+            if (pm2 != null && pm2.isIgnoringBatteryOptimizations(getPackageName())) toast("Sudah dikecualikan dari optimasi baterai");
             else startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + getPackageName()))); }); perm.addView(bat);
         content.addView(perm);
 
@@ -1720,7 +2285,7 @@ public class MainActivity extends Activity {
         addLink(links, "Info Aplikasi GameSpaceX", new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
         content.addView(links);
 
-        content.addView(Ui.tv(this, "GameSpaceX v2.0.4  •  by Jawaadalah  •  Android 7.0+", 11, Ui.MUTED, false));
+        content.addView(Ui.tv(this, "GameSpaceX v2.9.8  •  by Ooblek  •  Android 7.0+", 11, Ui.MUTED, false));
     }
     private void addLink(LinearLayout parent, String label, Intent intent) {
         Button b = Ui.btnSmall(this, label);

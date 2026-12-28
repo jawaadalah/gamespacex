@@ -35,7 +35,7 @@ public class TileMatchService extends TileService {
             // Without overlay permission Match cannot show anything; open
             // the Mode tab instead of marking the tile active on a lie.
             Intent i = new Intent(this, MainActivity.class);
-            i.putExtra("tab", 3);
+            i.putExtra("tab", 2);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             try {
                 if (Build.VERSION.SDK_INT >= 34) {

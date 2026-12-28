@@ -54,6 +54,7 @@ import java.util.Locale;
  *  Notification.Builder below that; overlay window type falls back pre-26. */
 public class OverlayService extends Service {
     private WindowManager wm; private View chip; private View panel; private TextView chipText;
+    private android.widget.LinearLayout ringBox;
     private WindowManager.LayoutParams chipParams; private final Handler h = new Handler(Looper.getMainLooper());
     private boolean panelOpen = false;
     private SharedPreferences sp;
@@ -89,8 +90,13 @@ public class OverlayService extends Service {
     private String gpuPathCache;
     private static long[] cpuMaxFreqCache;
     // FEATURE_CHIP_STYLES state
-    private int lastChipStyle = -1;
+    private int lastChipStyle = -1; private int lastRingSize = -1;
     private int lastChipPos = -1;
+    private int lastChipCustomX = Integer.MIN_VALUE, lastChipCustomY = Integer.MIN_VALUE;
+    // FEATURE_DOUBLE_TAP_ASSIST: double-tap on the chip runs a chosen
+    // GameSpaceX action. It never injects taps into other apps/games.
+    private long lastTapAt = 0;
+    private Runnable pendingSingleTap;
     // FEATURE_FPS_OVERLAY state: Choreographer frame counter in this service
     private Choreographer choreographer;
     private Choreographer.FrameCallback frameCb;
@@ -134,14 +140,36 @@ public class OverlayService extends Service {
         lastOpacity = sp.getInt("overlay_opacity", 90); lastTextSize = sizeSp;
         chipText = Ui.tv(this, "...", sizeSp, Ui.INK, true);
         chipText.setBackground(Ui.bg(Ui.CARD2, 30, 2)); chipText.setPadding(28, 14, 28, 14); chipText.setAlpha(opacity);
-        chip = chipText;
+        // FEATURE_CHIP_RING_PER_ITEM_V292: Lingkaran style = one small ring
+        // per stat item (user correction: not one big circle with the whole
+        // line spilling out). chip root holds text chip + ring row.
+        android.widget.FrameLayout chipRoot = new android.widget.FrameLayout(this);
+        ringBox = new android.widget.LinearLayout(this);
+        ringBox.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        ringBox.setVisibility(View.GONE);
+        chipRoot.addView(chipText);
+        chipRoot.addView(ringBox);
+        chip = chipRoot;
         chipParams = new WindowManager.LayoutParams(-2, -2, overlayType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
         chipParams.gravity = Gravity.TOP | Gravity.START; chipParams.x = 24; chipParams.y = 120;
         chip.setOnTouchListener(new View.OnTouchListener() {
             int sx, sy; float tx, ty; long downAt;
             @Override public boolean onTouch(View v, MotionEvent e) {
-                if (e.getAction() == MotionEvent.ACTION_DOWN) { sx = chipParams.x; sy = chipParams.y; tx = e.getRawX(); ty = e.getRawY(); downAt = System.currentTimeMillis(); return true; }
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    // Normalize to TOP|START so dragging and the saved custom
+                    // position mean the same thing from every preset.
+                    if (chipParams.gravity != (Gravity.TOP | Gravity.START)) {
+                        int[] loc = new int[2];
+                        chip.getLocationOnScreen(loc);
+                        chipParams.gravity = Gravity.TOP | Gravity.START;
+                        chipParams.x = loc[0]; chipParams.y = loc[1];
+                        try { wm.updateViewLayout(chip, chipParams); } catch (Throwable ignored) {}
+                    }
+                    sx = chipParams.x; sy = chipParams.y; tx = e.getRawX(); ty = e.getRawY();
+                    downAt = System.currentTimeMillis();
+                    return true;
+                }
                 if (e.getAction() == MotionEvent.ACTION_MOVE) {
                     chipParams.x = sx + (int) (e.getRawX() - tx); chipParams.y = sy + (int) (e.getRawY() - ty);
                     try { wm.updateViewLayout(chip, chipParams); } catch (Throwable ignored) {}
@@ -149,10 +177,24 @@ public class OverlayService extends Service {
                 }
                 if (e.getAction() == MotionEvent.ACTION_UP) {
                     float moved = Math.abs(e.getRawX() - tx) + Math.abs(e.getRawY() - ty);
-                    // A quick drag must not also open the panel on release.
-                    if (System.currentTimeMillis() - downAt < 300 && moved < Ui.dp(OverlayService.this, 12)) togglePanel();
+                    boolean tap = System.currentTimeMillis() - downAt < 300
+                        && moved < Ui.dp(OverlayService.this, 12);
+                    if (!tap) {
+                        // Drag finished: remember this exact spot (Bebas).
+                        cancelPendingSingleTap();
+                        if (moved >= Ui.dp(OverlayService.this, 12)) {
+                            sp.edit().putInt("chip_pos", 3)
+                                .putInt("chip_custom_x", chipParams.x)
+                                .putInt("chip_custom_y", chipParams.y).apply();
+                            lastChipPos = 3;
+                            lastChipCustomX = chipParams.x; lastChipCustomY = chipParams.y;
+                        }
+                        return true;
+                    }
+                    onChipTap();
                     return true;
                 }
+                if (e.getAction() == MotionEvent.ACTION_CANCEL) cancelPendingSingleTap();
                 return e.getAction() == MotionEvent.ACTION_CANCEL;
             }
         });
@@ -170,11 +212,89 @@ public class OverlayService extends Service {
         applyAssist();
         h.post(tick);
     }
-    /** FEATURE_CHIP_STYLES: five chip looks — 0 Klasik, 1 Minimal, 2 Neon,
-     *  3 Kaca, 4 Kotak. Re-applied live when the pref changes. */
+    /** FEATURE_CHIP_STYLES: seven chip looks — 0 Klasik, 1 Minimal,
+     *  2 Neon, 3 Kaca, 4 Kotak, 5 Lingkaran (ring like the dashboard RAM
+     *  ring, user order 28 Des 2026), 6 Diagonal (split-diagonal X
+     *  Raksasa identity). Re-applied live when the pref changes. */
+    private static class RingChipBg extends android.graphics.drawable.Drawable {
+        // FEATURE_CHIP_RING_VALUE_V293: arc sweep follows the real value.
+        // FEATURE_CHIP_RING_COLOR_V294: arc color = safety state —
+        // green safe, yellow mid, red near max (danger 0..1).
+        float fraction = 0.75f;
+        float danger = 0f;
+        private final android.graphics.Paint paint =
+            new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        @Override public void draw(android.graphics.Canvas c) {
+            android.graphics.Rect b = getBounds();
+            float cx = b.exactCenterX(), cy = b.exactCenterY();
+            float r = Math.min(b.width(), b.height()) / 2f - 4f;
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            paint.setColor(android.graphics.Color.argb(215, 8, 22, 50));
+            c.drawCircle(cx, cy, r, paint);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            paint.setStrokeWidth(7f);
+            paint.setColor(android.graphics.Color.rgb(24, 52, 96));
+            c.drawCircle(cx, cy, r - 5f, paint);
+            int arcColor = danger >= 0.8f ? android.graphics.Color.rgb(255, 70, 60)
+                : danger >= 0.5f ? android.graphics.Color.rgb(255, 200, 40)
+                : android.graphics.Color.rgb(40, 220, 120);
+            paint.setShader(null);
+            paint.setColor(arcColor);
+            float sweepDeg = Math.max(0f, Math.min(1f, fraction)) * 360f;
+            c.drawArc(new android.graphics.RectF(cx - r + 5f, cy - r + 5f,
+                cx + r - 5f, cy + r - 5f), -90f, sweepDeg, false, paint);
+            paint.setShader(null);
+        }
+        @Override public void setAlpha(int a) { paint.setAlpha(a); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) {
+            paint.setColorFilter(cf);
+        }
+        @Override public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+    private static class DiagonalChipBg extends android.graphics.drawable.Drawable {
+        private final android.graphics.Paint paint =
+            new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        @Override public void draw(android.graphics.Canvas c) {
+            android.graphics.Rect b = getBounds();
+            android.graphics.Path clip = new android.graphics.Path();
+            clip.addRoundRect(new android.graphics.RectF(b), 26f, 26f,
+                android.graphics.Path.Direction.CW);
+            c.save(); c.clipPath(clip);
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            paint.setColor(android.graphics.Color.rgb(5, 12, 30));
+            c.drawRect(b, paint);
+            android.graphics.Path split = new android.graphics.Path();
+            split.moveTo(b.left, b.top);
+            split.lineTo(b.right, b.top);
+            split.lineTo(b.right, b.top + b.height() * 0.42f);
+            split.lineTo(b.left, b.bottom);
+            split.close();
+            paint.setColor(android.graphics.Color.rgb(12, 48, 110));
+            c.drawPath(split, paint);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeWidth(5f);
+            paint.setColor(android.graphics.Color.rgb(0, 220, 255));
+            c.drawLine(b.left, b.bottom, b.right, b.top + b.height() * 0.42f, paint);
+            c.restore();
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeWidth(2f);
+            paint.setColor(android.graphics.Color.argb(190, 0, 190, 255));
+            c.drawRoundRect(new android.graphics.RectF(b), 26f, 26f, paint);
+        }
+        @Override public void setAlpha(int a) { paint.setAlpha(a); }
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) {
+            paint.setColorFilter(cf);
+        }
+        @Override public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
     private void applyChipStyle() {
         if (chipText == null || sp == null) return;
-        int st = Math.max(0, Math.min(4, sp.getInt("chip_style", 0)));
+        int st = Math.max(0, Math.min(6, sp.getInt("chip_style", 0)));
         lastChipStyle = st;
         int bgColor = Ui.CARD2, radius = 30, stroke = 2, txt = Ui.INK, padX = 28, padY = 14;
         switch (st) {
@@ -184,21 +304,124 @@ public class OverlayService extends Service {
             case 4: bgColor = Ui.CARD; radius = 8; stroke = 1; break;
             default: break;
         }
-        chipText.setBackground(Ui.bg(bgColor, radius, stroke));
+        chipText.setMinWidth(0); chipText.setMinHeight(0);
+        chipText.setGravity(android.view.Gravity.CENTER);
+        if (st == 5) {
+            // Lingkaran per item: rings are built in updateChip().
+            chipText.setBackground(Ui.bg(Ui.CARD2, radius, stroke));
+        } else if (st == 6) {
+            chipText.setBackground(new DiagonalChipBg());
+        } else if (st == 0) {
+            // Pro classic: layered blue gradient pill with hairline stroke.
+            android.graphics.drawable.GradientDrawable g =
+                new android.graphics.drawable.GradientDrawable(
+                    android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                    new int[]{ android.graphics.Color.rgb(22, 46, 92),
+                               android.graphics.Color.rgb(10, 24, 54) });
+            g.setCornerRadius(radius);
+            g.setStroke(2, android.graphics.Color.argb(190, 0, 190, 255));
+            chipText.setBackground(g);
+        } else {
+            chipText.setBackground(Ui.bg(bgColor, radius, stroke));
+        }
         chipText.setTextColor(txt);
         chipText.setPadding(padX, padY, padX, padY);
         chipText.setAlpha(Math.max(30, Math.min(100, sp.getInt("overlay_opacity", 90))) / 100f);
     }
-    /** Chip position presets — 0 kiri atas, 1 tengah atas, 2 kanan atas. */
+    /** Chip position presets — 0 kiri atas, 1 tengah atas, 2 kanan atas,
+     *  3 Bebas (exact spot from dragging the chip or the position sliders). */
     private void applyChipPos() {
         if (chipParams == null || sp == null) return;
-        int pos = Math.max(0, Math.min(2, sp.getInt("chip_pos", 0)));
+        int pos = Math.max(0, Math.min(3, sp.getInt("chip_pos", 0)));
         lastChipPos = pos;
-        chipParams.y = 120;
-        if (pos == 1) { chipParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL; chipParams.x = 0; }
-        else if (pos == 2) { chipParams.gravity = Gravity.TOP | Gravity.END; chipParams.x = 24; }
-        else { chipParams.gravity = Gravity.TOP | Gravity.START; chipParams.x = 24; }
+        if (pos == 3) {
+            int cx = sp.getInt("chip_custom_x", 24);
+            int cy = sp.getInt("chip_custom_y", 120);
+            lastChipCustomX = cx; lastChipCustomY = cy;
+            android.graphics.Point sz = new android.graphics.Point();
+            try { wm.getDefaultDisplay().getSize(sz); } catch (Throwable ignored) {}
+            chipParams.gravity = Gravity.TOP | Gravity.START;
+            chipParams.x = Math.max(0, Math.min(Math.max(0, sz.x - 80), cx));
+            chipParams.y = Math.max(0, Math.min(Math.max(0, sz.y - 60), cy));
+        } else {
+            chipParams.y = 120;
+            if (pos == 1) { chipParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL; chipParams.x = 0; }
+            else if (pos == 2) { chipParams.gravity = Gravity.TOP | Gravity.END; chipParams.x = 24; }
+            else { chipParams.gravity = Gravity.TOP | Gravity.START; chipParams.x = 24; }
+        }
         if (chip != null && wm != null) { try { wm.updateViewLayout(chip, chipParams); } catch (Throwable ignored) {} }
+    }
+
+    private void cancelPendingSingleTap() {
+        if (pendingSingleTap != null) {
+            h.removeCallbacks(pendingSingleTap);
+            pendingSingleTap = null;
+        }
+        lastTapAt = 0;
+    }
+
+    /** One tap opens the panel; with Double Tap Assist on, the single tap
+     *  waits one interval so a second tap can run the chosen action. */
+    private void onChipTap() {
+        try {
+            if (!sp.getBoolean("dtap_on", false)) { togglePanel(); return; }
+            int interval = Math.max(180, Math.min(600, sp.getInt("dtap_interval", 320)));
+            long now = System.currentTimeMillis();
+            if (pendingSingleTap != null && now - lastTapAt <= interval) {
+                h.removeCallbacks(pendingSingleTap);
+                pendingSingleTap = null;
+                lastTapAt = 0;
+                runDoubleTapAction();
+                return;
+            }
+            lastTapAt = now;
+            pendingSingleTap = () -> {
+                pendingSingleTap = null;
+                lastTapAt = 0;
+                if (!destroyed) togglePanel();
+            };
+            h.postDelayed(pendingSingleTap, interval);
+        } catch (Throwable ignored) {}
+    }
+
+    private void runDoubleTapAction() {
+        try {
+            int action = Math.max(0, Math.min(4, sp.getInt("dtap_action", 0)));
+            try {
+                android.os.Vibrator vb = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+                if (vb != null) vb.vibrate(35);
+            } catch (Throwable ignored) {}
+            switch (action) {
+                case 1:
+                    if (panelOpen) togglePanel();
+                    CaptureActivity.launch(this, "shot");
+                    break;
+                case 2:
+                    if (CaptureService.recording) {
+                        Intent si = new Intent(this, CaptureService.class);
+                        si.setAction(CaptureService.ACTION_STOP);
+                        try { startService(si); } catch (Throwable ignored) {}
+                    } else CaptureActivity.launch(this, "record");
+                    if (panelOpen) togglePanel();
+                    break;
+                case 3:
+                    CaptureService.addMarker(this, "M");
+                    Toast.makeText(this, Lang.tr(this, "⚑ Momen ditandai — daftarnya di Tools > Game Assist"),
+                        Toast.LENGTH_SHORT).show();
+                    break;
+                case 4: {
+                    boolean on = !sp.getBoolean("pubg_match", false);
+                    applyMatchMode(this, sp, on);
+                    Toast.makeText(this, Lang.tr(this, on
+                        ? "🎯 Mode Match PUBG: AKTIF" : "🎯 Mode Match PUBG: mati"),
+                        Toast.LENGTH_SHORT).show();
+                    break;
+                }
+                default:
+                    quickBoost(PerformanceEngine.TRIGGER_QUICK);
+                    break;
+            }
+        } catch (Throwable ignored) {}
     }
 
     // ---------- Game Assist ----------
@@ -226,8 +449,12 @@ public class OverlayService extends Service {
             crosshair.style = style;
             crosshair.colorIdx = color;
             int sizePx = Ui.dp(this, sizeDp);
-            if (crossParams != null && (crossParams.width != sizePx || crossParams.height != sizePx)) {
+            int dx = Ui.dp(this, Math.max(-60, Math.min(60, sp.getInt("assist_cross_dx", 0))));
+            int dy = Ui.dp(this, Math.max(-60, Math.min(60, sp.getInt("assist_cross_dy", 0))));
+            if (crossParams != null && (crossParams.width != sizePx || crossParams.height != sizePx
+                    || crossParams.x != dx || crossParams.y != dy)) {
                 crossParams.width = sizePx; crossParams.height = sizePx;
+                crossParams.x = dx; crossParams.y = dy;
                 try { wm.updateViewLayout(crosshair, crossParams); } catch (Throwable ignored) {}
             }
             // Only redraw when something actually changed (was: every tick).
@@ -254,6 +481,7 @@ public class OverlayService extends Service {
         if (wlOn && (wakeLock == null || !wakeLock.isHeld())) {
             try {
                 PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm == null) return;
                 wakeLock = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "GameSpaceX:assist");
                 wakeLock.setReferenceCounted(false);
                 // Bounded hold; applyAssist re-acquires on tick while enabled,
@@ -291,6 +519,14 @@ public class OverlayService extends Service {
             compassParams.y = Ui.dp(this, 6);
             try { wm.addView(compass, compassParams); startCompassSensors(); }
             catch (Throwable t) { compass = null; }
+        } else if (on && compass != null && compassParams != null) {
+            android.graphics.Point sz = new android.graphics.Point();
+            try { wm.getDefaultDisplay().getSize(sz); } catch (Throwable ignored) {}
+            int wantW = (int) (sz.x * 0.62);
+            if (wantW > 0 && compassParams.width != wantW) {
+                compassParams.width = wantW;
+                try { wm.updateViewLayout(compass, compassParams); } catch (Throwable ignored) {}
+            }
         } else if (!on && compass != null) {
             stopCompassSensors();
             try { wm.removeView(compass); } catch (Throwable ignored) {}
@@ -349,8 +585,10 @@ public class OverlayService extends Service {
     // 0 during the initial delay, 1..N during phases, 99 after the last one,
     // -1 when the timer is off.
     static int zonePhaseNum(SharedPreferences prefs) {
-        long start = prefs.getLong("pubg_zone_start", 0);
+        long start = PerformanceEngine.safeLong(prefs, "pubg_zone_start", 0);
         if (start <= 0) return -1;
+        long ageSec = (System.currentTimeMillis() - start) / 1000;
+        if (ageSec < 0 || ageSec > 3 * 3600) return -1; // stale/future timer
         boolean livik = prefs.getInt("pubg_zone_map", 0) == 2;
         int[][] T = livik ? ZONE_LIVIK : ZONE_BIG;
         long e = (System.currentTimeMillis() - start) / 1000;
@@ -377,8 +615,16 @@ public class OverlayService extends Service {
         return Lang.tr(ctx, adv[i]);
     }
     private String zoneLine() {
-        long start = sp.getLong("pubg_zone_start", 0);
+        long start = PerformanceEngine.safeLong(sp, "pubg_zone_start", 0);
         if (start <= 0) return null;
+        long ageSec = (System.currentTimeMillis() - start) / 1000;
+        if (ageSec < 0 || ageSec > 3 * 3600) {
+            // Forgotten timer from an old match: clear it instead of
+            // showing a nonsense countdown forever.
+            sp.edit().putLong("pubg_zone_start", 0).apply();
+            lastZoneKey = "";
+            return null;
+        }
         boolean livik = sp.getInt("pubg_zone_map", 0) == 2;
         int[][] T = livik ? ZONE_LIVIK : ZONE_BIG;
         long e = (System.currentTimeMillis() - start) / 1000;
@@ -410,6 +656,7 @@ public class OverlayService extends Service {
             "assist_timer", "assist_fps_game"};
         SharedPreferences.Editor ed = prefs.edit();
         ed.putBoolean("pubg_match", on);
+        if (on) ed.putBoolean("overlay_hidden_session", false);
         if (on) {
             if (!wasOn) {
                 // Remember what the user already had on, so switching Match
@@ -499,9 +746,17 @@ public class OverlayService extends Service {
             edgeBp = new WindowManager.LayoutParams(-1, ew, overlayType(), WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
             edgeBp.gravity = Gravity.BOTTOM;
             try { wm.addView(edgeL, edgeLp); wm.addView(edgeR, edgeRp); wm.addView(edgeB, edgeBp); }
-            catch (Throwable t) { edgeL = edgeR = edgeB = null; }
+            catch (Throwable t) {
+                // Partial add must not leak strips that can never be removed.
+                try { wm.removeView(edgeL); } catch (Throwable ignored) {}
+                try { wm.removeView(edgeR); } catch (Throwable ignored) {}
+                try { wm.removeView(edgeB); } catch (Throwable ignored) {}
+                edgeL = edgeR = edgeB = null;
+            }
         } else if (!on && edgeL != null) {
-            try { wm.removeView(edgeL); wm.removeView(edgeR); wm.removeView(edgeB); } catch (Throwable ignored) {}
+            try { wm.removeView(edgeL); } catch (Throwable ignored) {}
+            try { wm.removeView(edgeR); } catch (Throwable ignored) {}
+            try { wm.removeView(edgeB); } catch (Throwable ignored) {}
             edgeL = edgeR = edgeB = null;
         } else if (on && edgeL != null && edgeLp.width != ew) {
             edgeLp.width = ew; edgeRp.width = ew; edgeBp.height = ew;
@@ -664,14 +919,32 @@ public class OverlayService extends Service {
     private final Runnable tick = new Runnable() { @Override public void run() {
         if (destroyed) return;
         if (sp != null && sp.getInt("chip_style", 0) != lastChipStyle) applyChipStyle();
-        if (sp != null && sp.getInt("chip_pos", 0) != lastChipPos) applyChipPos();
+        if (sp != null && (sp.getInt("chip_pos", 0) != lastChipPos
+                || (sp.getInt("chip_pos", 0) == 3
+                    && (sp.getInt("chip_custom_x", 24) != lastChipCustomX
+                        || sp.getInt("chip_custom_y", 120) != lastChipCustomY)))) applyChipPos();
         if (sp != null && chipText != null) {
             int opacity = sp.getInt("overlay_opacity", 90);
             int textSize = Math.max(10, Math.min(20, sp.getInt("overlay_size", 12)));
             if (opacity != lastOpacity) { lastOpacity = opacity; applyChipStyle(); }
             if (textSize != lastTextSize) { lastTextSize = textSize; chipText.setTextSize(textSize); }
         }
-        applyAssist(); try { checkForegroundGame(); } catch (Throwable ignored) {} updateChip();
+        applyAssist(); try { checkForegroundGame(); } catch (Throwable ignored) {}
+        // Hidden session (game profile overlay off): chip/panel invisible,
+        // monitoring + profile restore keep working underneath.
+        if (chip != null && sp != null) {
+            // Hidden only makes sense during a profile game session.
+            if (sp.getBoolean("overlay_hidden_session", false)
+                    && GameProfile.activePkg(sp) == null
+                    && !sp.getBoolean("pubg_match", false)) {
+                sp.edit().putBoolean("overlay_hidden_session", false).apply();
+            }
+            boolean hidden = sp.getBoolean("overlay_hidden_session", false);
+            int want = hidden ? View.GONE : View.VISIBLE;
+            if (chip.getVisibility() != want) chip.setVisibility(want);
+            if (hidden && panelOpen) togglePanel();
+        }
+        updateChip();
         int refresh = sp == null ? 2000 : Math.max(1000, Math.min(5000, sp.getInt("overlay_refresh_ms", 2000)));
         if (!destroyed) h.postDelayed(this, refresh);
     } };
@@ -705,6 +978,8 @@ public class OverlayService extends Service {
                 || fg.contains("permissioncontroller")
                 || fg.contains("packageinstaller")) return;
         if (isKnownGame(fg)) {
+            sp.edit().putBoolean("overlay_hidden_session",
+                !GameProfile.overlayEnabled(sp, fg)).apply();
             if (!fg.equals(lastForegroundGame)) {
                 lastForegroundGame = fg;
                 String label = fg;
@@ -723,6 +998,11 @@ public class OverlayService extends Service {
             if (lastForegroundGame != null) {
                 lastForegroundGame = null;
                 GameProfile.restoreSession(this, sp);
+                sp.edit().putBoolean("overlay_hidden_session", false).apply();
+            } else if (fg.equals(getPackageName())) {
+                // Back in GameSpaceX: never leave the chip hidden.
+                GameProfile.restoreSession(this, sp);
+                sp.edit().putBoolean("overlay_hidden_session", false).apply();
             }
             lastBoostedPkg = null;
         }
@@ -733,7 +1013,8 @@ public class OverlayService extends Service {
     private void updateChip() {
         if (chipText == null) return;
         ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
-        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo(); am.getMemoryInfo(mi);
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        if (am != null) am.getMemoryInfo(mi);
         int ramPct = (int) ((mi.totalMem - mi.availMem) * 100 / Math.max(1, mi.totalMem));
         Intent bi = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         int lvl = bi != null ? bi.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) : -1;
@@ -797,30 +1078,174 @@ public class OverlayService extends Service {
             if (sp.getBoolean("assist_timer", false)) sb.append("\n").append(timerTxt);
         }
         chipText.setText(sb.toString());
+        // FEATURE_CHIP_RING_PER_ITEM_V292: render each stat as its own
+        // small dashboard-style ring.
+        boolean ringMode = sp.getInt("chip_style", 0) == 5;
+        if (ringBox != null) {
+            ringBox.setVisibility(ringMode ? View.VISIBLE : View.GONE);
+            chipText.setVisibility(ringMode ? View.GONE : View.VISIBLE);
+            if (ringMode) {
+                java.util.ArrayList<String[]> items = new java.util.ArrayList<>();
+                if (battWarn && blinkPhase) items.add(new String[]{lvl + "%", "⚠", String.valueOf(lvl / 100f), "1"});
+                if (zl != null) items.add(new String[]{zl.replace("⏳ ", ""), "Zona", "0.5", "0.5"});
+                if (sp.getBoolean("chip_ram", true)) items.add(new String[]{ramPct + "%", "RAM", String.valueOf(ramPct / 100f), String.valueOf(ramPct / 100f)});
+                if (sp.getBoolean("chip_batt", true)) items.add(new String[]{lvl + "%", "Batt", String.valueOf(Math.max(0, lvl) / 100f), String.valueOf(1f - Math.max(0, lvl) / 100f)});
+                if (sp.getBoolean("chip_temp", true)) items.add(new String[]{temp / 10f + "°", "Suhu", String.valueOf(Math.min(1f, temp / 600f)), String.valueOf(Math.min(1f, temp / 600f))});
+                if (sp.getBoolean("chip_cpu", false)) { float c = cpuUsage(); items.add(new String[]{c < 0 ? "--" : Math.round(c) + "%", "CPU", String.valueOf(c < 0 ? 0 : c / 100f), String.valueOf(c < 0 ? 0 : c / 100f)}); }
+                if (sp.getBoolean("chip_gpu", false)) { float g = gpuUsage(); items.add(new String[]{g < 0 ? "--" : Math.round(g) + "%", "GPU", String.valueOf(g < 0 ? 0 : g / 100f), String.valueOf(g < 0 ? 0 : g / 100f)}); }
+                if (sp.getBoolean("assist_fps", false)) items.add(new String[]{currentFps < 0 ? "..." : String.valueOf(currentFps), "FPS", String.valueOf(currentFps < 0 ? 0 : Math.min(1f, currentFps / 120f)), String.valueOf(currentFps < 0 ? 0.5f : 1f - Math.min(1f, currentFps / 120f))});
+                if (sp.getBoolean("assist_fps_game", false)) items.add(new String[]{CaptureService.fpsCapturing && CaptureService.gameFps >= 0 ? String.valueOf(CaptureService.gameFps) : "--", "FPSG", String.valueOf(CaptureService.fpsCapturing && CaptureService.gameFps >= 0 ? Math.min(1f, CaptureService.gameFps / 120f) : 0), String.valueOf(CaptureService.fpsCapturing && CaptureService.gameFps >= 0 ? 1f - Math.min(1f, CaptureService.gameFps / 120f) : 0.5f)});
+                if (sp.getBoolean("assist_ping", false)) items.add(new String[]{lastPingMs >= 0 ? lastPingMs + "" : "--", "Ping", String.valueOf(lastPingMs >= 0 ? Math.max(0f, 1f - lastPingMs / 300f) : 0), String.valueOf(lastPingMs >= 0 ? Math.min(1f, lastPingMs / 300f) : 0.5f)});
+                if (sp.getBoolean("assist_timer", false)) items.add(new String[]{fmtElapsed(System.currentTimeMillis() - startMillis), "⏱", "0.75", "0"});
+                if (items.isEmpty()) items.add(new String[]{"X", "GameSpaceX", "1", "0"});
+                // FEATURE_CHIP_RING_SIZE_V295: editable ring size,
+                // default compact 32dp (user: still too big at 38).
+                int ringDp = Math.max(26, Math.min(56, sp.getInt("chip_ring_size", 32)));
+                if (ringBox.getChildCount() != items.size() || ringDp != lastRingSize) {
+                    lastRingSize = ringDp;
+                    ringBox.removeAllViews();
+                    int side = Ui.dp(this, ringDp);
+                    for (int i = 0; i < items.size(); i++) {
+                        TextView rv = Ui.tv(this, "", Math.max(7, Math.min(11, ringDp / 4)), Ui.INK, true);
+                        rv.setSingleLine(true);
+                        rv.setGravity(android.view.Gravity.CENTER);
+                        rv.setBackground(new RingChipBg());
+                        rv.setPadding(4, 4, 4, 4);
+                        android.widget.LinearLayout.LayoutParams lp =
+                            new android.widget.LinearLayout.LayoutParams(side, side);
+                        if (i > 0) lp.setMargins(Ui.dp(this, 4), 0, 0, 0);
+                        ringBox.addView(rv, lp);
+                    }
+                }
+                float op = Math.max(30, Math.min(100, sp.getInt("overlay_opacity", 90))) / 100f;
+                ringBox.setAlpha(op);
+                for (int i = 0; i < items.size(); i++) {
+                    TextView rv = (TextView) ringBox.getChildAt(i);
+                    rv.setText(items.get(i)[0]); // value only, no label (user order)
+                    if (rv.getBackground() instanceof RingChipBg) {
+                        RingChipBg bg = (RingChipBg) rv.getBackground();
+                        float fr = 0f;
+                        try { fr = Float.parseFloat(items.get(i)[2]); } catch (Throwable ignored) {}
+                        float dg = 0f;
+                        try { dg = Float.parseFloat(items.get(i)[3]); } catch (Throwable ignored) {}
+                        if (Math.abs(bg.fraction - fr) > 0.005f
+                                || Math.abs(bg.danger - dg) > 0.005f) {
+                            bg.fraction = fr; bg.danger = dg; bg.invalidateSelf();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // FEATURE_PANEL_GLASS_V296: Kaca Transparan quick panel (user pick
+    // option 2, 28 Des 2026) — compact glass card, circle icon actions,
+    // game stays visible behind it. All previous actions preserved.
+    private android.widget.LinearLayout glassCircle(String icon, String label,
+            View.OnClickListener click) {
+        android.widget.LinearLayout col = new android.widget.LinearLayout(this);
+        col.setOrientation(android.widget.LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        TextView circle = Ui.tv(this, icon, 19, Color.WHITE, true);
+        circle.setGravity(Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable g =
+            new android.graphics.drawable.GradientDrawable();
+        g.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        g.setColor(Color.argb(70, 255, 255, 255));
+        g.setStroke(Ui.dp(this, 1), Color.argb(150, 255, 255, 255));
+        circle.setBackground(g);
+        int side = Ui.dp(this, 54);
+        col.addView(circle, new android.widget.LinearLayout.LayoutParams(side, side));
+        TextView lab = Ui.tv(this, label, 10, Color.WHITE, false);
+        lab.setGravity(Gravity.CENTER);
+        col.addView(lab);
+        col.setOnClickListener(click);
+        col.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        return col;
     }
     private void togglePanel() {
         if (panelOpen) {
             if (panel != null) { try { wm.removeView(panel); } catch (Throwable ignored) {} }
             panelOpen = false; panel = null; pingView = null; return;
         }
-        // FEATURE_PANEL_SCROLL_FIX: the panel content is taller than a landscape
-        // screen, which hid the close button and trapped the user. Now the panel
-        // is height-capped and scrollable, with a big ✕ close button at the top.
         LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(Ui.bg(Ui.CARD, 24, 2)); box.setPadding(30, 24, 30, 24);
+        android.graphics.drawable.GradientDrawable glass =
+            new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                new int[]{Color.argb(150, 90, 140, 210), Color.argb(140, 16, 36, 78)});
+        glass.setCornerRadius(Ui.dp(this, 26));
+        glass.setStroke(Ui.dp(this, 1), Color.argb(170, 255, 255, 255));
+        box.setBackground(glass);
+        box.setPadding(Ui.dp(this,16), Ui.dp(this,14), Ui.dp(this,16), Ui.dp(this,14));
         LinearLayout head = new LinearLayout(this); head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView ttl = Ui.tv(this, "Panel Cepat GameSpaceX", 14, Ui.ACCENT, true);
+        TextView ttl = Ui.tv(this, "Panel Cepat GameSpaceX", 15, Color.WHITE, true);
         head.addView(ttl, new LinearLayout.LayoutParams(0, -2, 1f));
-        // compact ✕ chip, NOT Ui.btn: Ui.btn forces MATCH_PARENT width, which
-        // crushed the title to zero width in this row (seen in the user screenshot)
-        TextView closeX = Ui.tv(this, "✕ Tutup", 13, Ui.INK, true);
-        closeX.setBackground(Ui.bg(Ui.CARD2, Ui.dp(this, 10), 1));
-        closeX.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
+        TextView closeX = Ui.tv(this, "✕", 16, Color.WHITE, true);
+        closeX.setGravity(Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable cg =
+            new android.graphics.drawable.GradientDrawable();
+        cg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        cg.setColor(Color.argb(70, 255, 255, 255));
+        cg.setStroke(Ui.dp(this, 1), Color.argb(150, 255, 255, 255));
+        closeX.setBackground(cg);
+        int cs = Ui.dp(this, 34);
         closeX.setOnClickListener(v -> togglePanel());
-        head.addView(closeX);
+        head.addView(closeX, new LinearLayout.LayoutParams(cs, cs));
         box.addView(head);
-        box.addView(Ui.tv(this, "Kecerahan jendela", 12, Ui.MUTED, false));
+        // Circle action grid, two rows of four.
+        boolean zoneOn = sp.getLong("pubg_zone_start", 0) > 0;
+        boolean mmOn = sp.getBoolean("pubg_match", false);
+        android.widget.LinearLayout[] rows = new android.widget.LinearLayout[2];
+        for (int i = 0; i < 2; i++) {
+            rows[i] = new android.widget.LinearLayout(this);
+            rows[i].setOrientation(android.widget.LinearLayout.HORIZONTAL);
+            box.addView(rows[i]);
+        }
+        java.util.ArrayList<View> circles = new java.util.ArrayList<>();
+        circles.add(glassCircle("⚡", "Boost", v -> quickBoost(PerformanceEngine.TRIGGER_QUICK)));
+        circles.add(glassCircle(CaptureService.recording ? "⏹" : "⏺",
+            CaptureService.recording ? "Stop" : "Rekam", v -> {
+            if (CaptureService.recording) {
+                Intent si = new Intent(this, CaptureService.class); si.setAction(CaptureService.ACTION_STOP);
+                try { startService(si); } catch (Throwable ignored) {}
+            } else CaptureActivity.launch(this, "record");
+            togglePanel();
+        }));
+        circles.add(glassCircle("📸", "Screenshot", v -> {
+            CaptureActivity.launch(this, "shot"); togglePanel();
+        }));
+        circles.add(glassCircle("⚑", "Tandai", v -> {
+            CaptureService.addMarker(this, "M");
+            Toast.makeText(this, Lang.tr(this, "⚑ Momen ditandai — daftarnya di Tools > Game Assist"), Toast.LENGTH_SHORT).show();
+            togglePanel();
+        }));
+        circles.add(glassCircle("🌀", zoneOn ? "Stop Zona" : "Zona", v -> {
+            if (sp.getLong("pubg_zone_start", 0) > 0) sp.edit().putLong("pubg_zone_start", 0).apply();
+            else sp.edit().putLong("pubg_zone_start", System.currentTimeMillis()).apply();
+            togglePanel();
+        }));
+        circles.add(glassCircle("🎯", mmOn ? "Match OFF" : "Match", v -> {
+            applyMatchMode(this, sp, !mmOn); togglePanel();
+        }));
+        circles.add(glassCircle(sp.getBoolean("assist_rotlock", false) ? "🔓" : "🔒", "Rotasi", v -> {
+            if (!Settings.System.canWrite(this)) {
+                Toast.makeText(this, Lang.tr(this, "Izinkan 'Ubah setelan sistem' dulu lewat aplikasi GameSpaceX"), Toast.LENGTH_LONG).show();
+            } else {
+                boolean locked = toggleRotationLock(this, sp);
+                Toast.makeText(this, Lang.tr(this, locked ? "🔒 Rotasi dikunci di orientasi ini" : "🔓 Kunci rotasi dilepas"), Toast.LENGTH_SHORT).show();
+            }
+            togglePanel();
+        }));
+        circles.add(glassCircle("🔕", "DND", v -> {
+            Intent i = new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i);
+        }));
+        for (int i = 0; i < circles.size(); i++) {
+            rows[i / 4].addView(circles.get(i),
+                new LinearLayout.LayoutParams(0, -2, 1f));
+        }
+        // Compact sliders.
+        box.addView(Ui.tv(this, "Kecerahan jendela", 11, Color.WHITE, false));
         SeekBar bright = new SeekBar(this); bright.setMax(255);
         try { bright.setProgress(Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128)); } catch (Exception ignored) {}
         bright.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
@@ -841,7 +1266,7 @@ public class OverlayService extends Service {
             public void onStopTrackingTouch(SeekBar s) {}
         });
         box.addView(bright);
-        box.addView(Ui.tv(this, "Volume media", 12, Ui.MUTED, false));
+        box.addView(Ui.tv(this, "Volume media", 11, Color.WHITE, false));
         final AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
         SeekBar vol = new SeekBar(this); vol.setMax(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
         vol.setProgress(audio.getStreamVolume(AudioManager.STREAM_MUSIC));
@@ -851,92 +1276,50 @@ public class OverlayService extends Service {
         });
         box.addView(vol);
         if (sp.getBoolean("assist_ping", false)) {
-            box.addView(Ui.tv(this, "Grafik ping (ms, maks 300)", 12, Ui.MUTED, false));
+            box.addView(Ui.tv(this, "Grafik ping (ms, maks 300)", 11, Color.WHITE, false));
             pingView = new PingView(this);
-            pingView.setLayoutParams(new LinearLayout.LayoutParams(-1, Ui.dp(this, 40)));
+            pingView.setLayoutParams(new LinearLayout.LayoutParams(-1, Ui.dp(this, 36)));
             pingView.setData(new java.util.ArrayList<>(pingSamples));
             box.addView(pingView);
         }
-        android.widget.Button boost = Ui.btn(this, "⚡ Boost Cepat", true);
-        boost.setOnClickListener(v -> quickBoost(PerformanceEngine.TRIGGER_QUICK));
-        box.addView(boost);
-        android.widget.Button rec = Ui.btn(this, CaptureService.recording ? "⏹ Stop Rekam Layar" : "⏺ Rekam Layar", false);
-        rec.setOnClickListener(v -> {
-            if (CaptureService.recording) {
-                Intent si = new Intent(this, CaptureService.class); si.setAction(CaptureService.ACTION_STOP);
-                try { startService(si); } catch (Throwable ignored) {}
-            } else CaptureActivity.launch(this, "record");
-            togglePanel();
-        });
-        box.addView(rec);
-        android.widget.Button shot = Ui.btn(this, "📸 Screenshot Cepat", false);
-        shot.setOnClickListener(v -> { CaptureActivity.launch(this, "shot"); togglePanel(); });
-        box.addView(shot);
-        // FEATURE_XCAPTURE manual marker, one tap from the quick panel
-        android.widget.Button mark = Ui.btn(this, "⚑ Tandai Momen (X Capture)", false);
-        mark.setOnClickListener(v -> {
-            CaptureService.addMarker(this, "M");
-            Toast.makeText(this, Lang.tr(this, "⚑ Momen ditandai — daftarnya di Tools > Game Assist"), Toast.LENGTH_SHORT).show();
-            togglePanel();
-        });
-        box.addView(mark);
-        // FEATURE_ZONE_TIMER + FEATURE_MATCH_MODE quick-panel controls
-        boolean zoneOn = sp.getLong("pubg_zone_start", 0) > 0;
-        android.widget.Button zoneBtn = Ui.btn(this, zoneOn ? "⏹ Stop Timer Zona" : "🌀 Mulai Timer Zona", false);
-        zoneBtn.setOnClickListener(v -> {
-            if (sp.getLong("pubg_zone_start", 0) > 0) sp.edit().putLong("pubg_zone_start", 0).apply();
-            else sp.edit().putLong("pubg_zone_start", System.currentTimeMillis()).apply();
-            togglePanel();
-        });
-        box.addView(zoneBtn);
-        boolean mmOn = sp.getBoolean("pubg_match", false);
-        android.widget.Button mmBtn = Ui.btn(this, mmOn ? "🎯 Mode Match PUBG: MATIKAN" : "🎯 Mode Match PUBG", false);
-        mmBtn.setOnClickListener(v -> { applyMatchMode(this, sp, !mmOn); togglePanel(); });
-        box.addView(mmBtn);
-        android.widget.Button statsBtn = Ui.btn(this, "📊 Catat Hasil Match", false);
+        // Small glass pill actions row.
+        LinearLayout pills = new LinearLayout(this);
+        pills.setOrientation(LinearLayout.HORIZONTAL);
+        TextView statsBtn = Ui.tv(this, "📊 Catat Hasil Match", 12, Color.WHITE, true);
+        statsBtn.setGravity(Gravity.CENTER);
+        statsBtn.setBackground(Ui.bg(Color.argb(70, 255, 255, 255), Ui.dp(this, 16), 1));
+        statsBtn.setPadding(Ui.dp(this, 10), Ui.dp(this, 9), Ui.dp(this, 10), Ui.dp(this, 9));
         statsBtn.setOnClickListener(v -> {
-            Intent i = new Intent(this, MainActivity.class); i.putExtra("tab", 3);
+            Intent i = new Intent(this, MainActivity.class); i.putExtra("tab", 2);
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             startActivity(i); togglePanel();
         });
-        box.addView(statsBtn);
-        android.widget.Button rot = Ui.btn(this, sp.getBoolean("assist_rotlock", false) ? "🔓 Lepas Kunci Rotasi" : "🔒 Kunci Rotasi Layar", false);
-        rot.setOnClickListener(v -> {
-            if (!Settings.System.canWrite(this)) {
-                Toast.makeText(this, Lang.tr(this, "Izinkan 'Ubah setelan sistem' dulu lewat aplikasi GameSpaceX"), Toast.LENGTH_LONG).show();
-            } else {
-                boolean locked = toggleRotationLock(this, sp);
-                Toast.makeText(this, Lang.tr(this, locked ? "🔒 Rotasi dikunci di orientasi ini" : "🔓 Kunci rotasi dilepas"), Toast.LENGTH_SHORT).show();
-            }
-            togglePanel();
-        });
-        box.addView(rot);
-        android.widget.Button dnd = Ui.btn(this, "Jangan Ganggu (DND) — buka pengaturan", false);
-        dnd.setOnClickListener(v -> { Intent i = new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS); i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(i); });
-        box.addView(dnd);
+        pills.addView(statsBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         if (CaptureService.sessionAlive) {
-            android.widget.Button endSess = Ui.btn(this, "⏹ Akhiri Sesi Tangkap Layar", false);
+            TextView endSess = Ui.tv(this, "⏹ Akhiri Sesi Tangkap", 12, Color.WHITE, true);
+            endSess.setGravity(Gravity.CENTER);
+            endSess.setBackground(Ui.bg(Color.argb(70, 255, 255, 255), Ui.dp(this, 16), 1));
+            endSess.setPadding(Ui.dp(this, 10), Ui.dp(this, 9), Ui.dp(this, 10), Ui.dp(this, 9));
             endSess.setOnClickListener(v -> {
                 Intent si = new Intent(this, CaptureService.class); si.setAction(CaptureService.ACTION_END_SESSION);
                 try { startService(si); } catch (Throwable ignored) {}
                 togglePanel();
             });
-            box.addView(endSess);
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(0, -2, 1f);
+            elp.setMargins(Ui.dp(this, 8), 0, 0, 0);
+            pills.addView(endSess, elp);
         }
-        android.widget.Button back = Ui.btn(this, "Kembali", false);
-        back.setOnClickListener(v -> togglePanel());
-        box.addView(back);
-        // FEATURE_PANEL_EXACT_HEIGHT: exact window size from the start. The old
-        // wrap-height window plus a post() resize left the ScrollView body blank
-        // on the user phone (header only, no controls) — with an exact height
-        // the ScrollView measures and draws its content in the first pass.
+        box.addView(pills);
+        // FEATURE_PANEL_SCROLL_FIX + FEATURE_PANEL_EXACT_HEIGHT: exact
+        // capped window size from the start, scrollable body, close button
+        // always reachable (lessons from the old panel, kept in glass).
         android.widget.ScrollView sv = new android.widget.ScrollView(this);
         sv.setFillViewport(true);
         sv.addView(box, new android.widget.FrameLayout.LayoutParams(-1, -2));
         android.graphics.Point sz = new android.graphics.Point();
         wm.getDefaultDisplay().getSize(sz);
-        int panelW = Math.min((int) (sz.x * 0.92), Ui.dp(this, 560));
-        int panelH = (int) (sz.y * 0.88);
+        int panelW = Math.min((int) (sz.x * 0.92), Ui.dp(this, 430));
+        int panelH = Math.min((int) (sz.y * 0.88), Ui.dp(this, 430));
         final WindowManager.LayoutParams lp = new WindowManager.LayoutParams(panelW, panelH, overlayType(), WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.CENTER; panel = sv; wm.addView(panel, lp); panelOpen = true;
     }

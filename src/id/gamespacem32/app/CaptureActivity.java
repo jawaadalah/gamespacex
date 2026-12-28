@@ -57,7 +57,19 @@ public class CaptureActivity extends Activity {
         box.addView(t);
         setContentView(box);
         MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-        startActivityForResult(mpm.createScreenCaptureIntent(), 77);
+        if (mpm == null) {
+            try { Toast.makeText(this, "Tangkap layar tidak tersedia di HP ini", Toast.LENGTH_LONG).show(); }
+            catch (Throwable ignored) {}
+            finish();
+            return;
+        }
+        try {
+            startActivityForResult(mpm.createScreenCaptureIntent(), 77);
+        } catch (Throwable err) {
+            try { Toast.makeText(this, "Tangkap layar tidak bisa dibuka", Toast.LENGTH_LONG).show(); }
+            catch (Throwable ignored) {}
+            finish();
+        }
     }
 
     private void sendToService(String action, Intent data, int rc) {

@@ -61,6 +61,7 @@ public class CaptureService extends Service {
     private ParcelFileDescriptor pfd;
     private boolean shotDone = false;
     private boolean shotInProgress = false;
+    private int shotGeneration = 0;
     private final Runnable fpsTicker = new Runnable() {
         @Override public void run() {
             if (!fpsCapturing) return;
@@ -90,6 +91,7 @@ public class CaptureService extends Service {
         try {
             android.content.SharedPreferences sp = ctx.getSharedPreferences("gs", android.content.Context.MODE_PRIVATE);
             String old = sp.getString("moment_log", "");
+            if (old == null) old = "";
             java.util.ArrayList<String> list = new java.util.ArrayList<>();
             if (!old.isEmpty()) for (String e : old.split(";")) if (!e.isEmpty()) list.add(e);
             list.add(System.currentTimeMillis() + "|" + type);
@@ -299,6 +301,7 @@ public class CaptureService extends Service {
         try {
             shotDone = false;
             shotInProgress = true;
+            final int gen = ++shotGeneration;
             shotReader = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2);
             shotVd = session.createVirtualDisplay("gsx-shot", dm.widthPixels, dm.heightPixels, dm.densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, shotReader.getSurface(), null, null);
@@ -329,7 +332,13 @@ public class CaptureService extends Service {
                     releaseShot();
                 }
             }, h);
-            h.postDelayed(() -> { if (shotInProgress && !shotDone) { toast("Screenshot timeout"); releaseShot(); } }, 5000);
+            h.postDelayed(() -> {
+                // Only this shot's own timeout may release it — a stale
+                // timeout must not kill the next screenshot.
+                if (gen == shotGeneration && shotInProgress && !shotDone) {
+                    toast("Screenshot timeout"); releaseShot();
+                }
+            }, 5000);
         } catch (Throwable t) {
             toast("Screenshot gagal: " + t.getMessage());
             releaseShot();
@@ -345,6 +354,7 @@ public class CaptureService extends Service {
     }
 
     private void saveShot(Bitmap bmp) {
+        Uri pendingUri = null;
         try {
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues cv = new ContentValues();
@@ -354,6 +364,7 @@ public class CaptureService extends Service {
                 cv.put(MediaStore.Images.Media.IS_PENDING, 1);
                 Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
                 if (uri == null) throw new IllegalStateException("MediaStore insert gagal");
+                pendingUri = uri;
                 OutputStream os = getContentResolver().openOutputStream(uri);
                 bmp.compress(Bitmap.CompressFormat.PNG, 100, os);
                 if (os != null) os.close();
@@ -370,6 +381,10 @@ public class CaptureService extends Service {
             }
             toast("📸 Screenshot tersimpan di Pictures/GameSpaceX");
         } catch (Throwable t) {
+            // No orphan pending row when saving fails halfway.
+            if (pendingUri != null) {
+                try { getContentResolver().delete(pendingUri, null, null); } catch (Throwable ignored) {}
+            }
             toast("Simpan screenshot gagal: " + t.getMessage());
         }
     }
@@ -461,7 +476,12 @@ public class CaptureService extends Service {
     }
 
     private void toast(final String msg) {
-        h.post(() -> Toast.makeText(getApplicationContext(), Lang.tr(getApplicationContext(), msg), Toast.LENGTH_SHORT).show());
+        h.post(() -> {
+            try {
+                Toast.makeText(getApplicationContext(),
+                    Lang.tr(getApplicationContext(), msg), Toast.LENGTH_SHORT).show();
+            } catch (Throwable ignored) {}
+        });
     }
 
     @Override public void onDestroy() {
